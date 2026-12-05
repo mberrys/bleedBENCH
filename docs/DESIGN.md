@@ -1,0 +1,233 @@
+# bleedBENCH redesign: an independent second judge for medic
+
+This document explains the v3 shape of the repository. It replaces the v2.1
+specification, which is now under `archive/v2.1/`.
+
+## What bleedBENCH is for
+
+bleedBENCH has two jobs.
+
+1. It is a clean, versioned home for the print-job corpus.
+2. It is an independent second judge for medic. A filler hands back a bled
+   page. bleedBENCH tells you whether the trim is untouched, whether paper
+   edges stayed paper, and how far the ring is from the real bleed, with
+   intervals that respect client families.
+
+It does not train models. It does not generate synthetic pages. It does not
+grow a specification. v2.1 did all three, and the result was 1,703 lines of
+spec, a training package, and a synthetic-page generator whose rankings did
+not transfer to real pages (Spearman 0.64, below the 0.8 target). The
+measurements that did work are kept.
+
+## Target layout
+
+```text
+bleedbench/
+  __main__.py        CLI: init-salt, intake, review, manifest, register, score, power
+  config.py          paths, bleed_px
+  colour.py          CIEDE2000
+  geometry.py        Geometry, canvas_masks, rot, unrot (tile placement removed)
+  content.py         content class of a strip from its GT (moved out of features.py)
+  privacy.py         hashed ids, strict export validator
+  store.py           InputStore, LabelStore (label access refused during inference)
+  seeds.py
+  ingest/            inventory, exclusions, probe, review queue
+  render/            trim-aligned PDF render
+  label/             edge classes, vector evidence, render + label pipeline
+  families.py        client-family clustering
+  splits.py          dev / test split by family
+  census.py          corpus description (edge classes, depth, quiet share)
+  manifest.py        NEW  versioned manifest of every file and page
+  judge.py           NEW  Filler contract, incumbent, scorer, runner
+  registration.py    NEW  frozen pre-registration, one scoring pass per hold-out
+  power.py           NEW  families needed for an effect size
+  baselines/         classical fills as fillers (edge_repeat, stretch, mirror, ...)
+  harness/metrics.py per-strip metrics A to D, restraint, severe
+  harness/stats.py   Clopper-Pearson, ICC, family-cluster bootstrap
+  harness/learned.py sealed(): label-store tripwire around a filler call
+aggregates/
+  census_c0.json        corpus description, k-anonymous
+  manifest_summary.json counts from the manifest, k-anonymous
+docs/DESIGN.md
+archive/v2.1/           everything removed, with a README that maps old names
+```
+
+## What is removed and why
+
+| Removed | Reason |
+|---|---|
+| `bleedbench/train/` (models, FFC, data, trainers, gates) | Model training. Out of scope. |
+| `bleedbench/bleedgen.py` | Synthetic pages. They do not rank methods like real pages. |
+| `bleedbench/harness/gate.py`, `report.py`, `aggregate.py` | Gate tuning and the dev table for trained models. |
+| `bleedbench/harness/run.py` | The tile runner. The judge scores whole pages, so the four-orientation trick, tile placement, `run_parallel` and part merging have no caller. |
+| `bleedbench/baselines/lama.py`, `bleedbench/safe_ckpt.py` | A model filler and its weight loader. medic brings its own models. |
+| `bleedbench/features.py` gate half | `tile_features` fed the gate. The content-class half moves to `content.py` because the metrics need it. |
+| `geometry.py` tile placement (`place_tiles`, `cut_tile`, `cut_all`, `latent_regen`, `whole_page_margins`) | Only the tile runner called them. |
+| `SPEC.md`, `reviews/`, `docs/review-checklist.md`, `HANDOFF.md`, `tools/verify_spec_numbers.py` | The v2.1 spec and its audits. Kept in the archive for the rule history (V1 to V14, DD decisions). |
+| `aggregates/dev_c0.json`, `transfer_c0.json`, `cost_c0.json` | Model comparison tables. |
+| `pyproject.toml` `ml` extra | Torch is no longer a dependency of this repo. |
+| tests for the modules above | A test for deleted code tests nothing. They move to `archive/v2.1/tests/`. |
+
+Kept on purpose. `census.py` describes the corpus (edge classes, hidden-bleed
+depth, quiet share) and is the numerical backing for the manifest summary.
+`baselines/classical.py` holds reference fillers that are not models, and the
+incumbent lives there.
+
+## The filler contract
+
+```python
+def fill(page: np.ndarray, trim: TrimBox, bleed_px: int) -> np.ndarray
+```
+
+- `page` is an `(H, W, 3)` uint8 RGB array. When the judge calls a filler,
+  `page` holds the trim content only. No pixel outside the trim ever leaves
+  the label store, so a filler cannot read ground truth by accident.
+- `trim` is a half-open pixel rectangle `(x0, y0, x1, y1)` inside `page`.
+- `bleed_px` is the ring width to add on every side.
+- The result has shape `(th + 2b, tw + 2b, 3)`, and the trim pixels at
+  offset `(b, b)` are bit-identical to the input.
+
+This is medic's existing `fill(image, trim, bleed_px)` signature, so medic's
+fills plug in without a wrapper. bleedBENCH defines its own `TrimBox` and
+never imports medic.
+
+Two ways to supply a filler.
+
+- In process. Any callable with the contract. `judge` wraps each call in
+  `harness.learned.sealed()`, which makes `LabelStore` refuse to open. That
+  is a tripwire, not a sandbox. A filler that already holds a store handle
+  or reads `_private/` directly is still in process.
+- Out of process. `SubprocessFiller(command)` writes `page.png` and
+  `args.json` to a temporary directory, runs the command, and reads
+  `out.png` back. medic's side is a small script that reads those two files
+  and writes the third. Nothing of bleedBENCH runs in that process.
+
+## How a page is scored
+
+The judge takes the ground-truth canvas from the label store (trim plus the
+real bleed ring), gives the filler the trim content, and gets back a bled
+page. Then it checks four things.
+
+1. **Trim untouched.** The output shape is right and every trim pixel equals
+   the input. One changed pixel fails the page.
+2. **Paper edges stay paper.** On each edge labelled `NO_INK`, count ring
+   pixels more than 2 ΔE00 from paper (`stop_false_ink`, `stop_blob_px`).
+3. **Error inside the real bleed ring.** Each edge is a strip. The top and
+   bottom strips include their corner squares, so the four strips partition
+   the ring. Each strip is scored with the existing `metrics.prepare` and
+   `metrics.score` on the V12 scored width, with 16 rows of trim context so
+   the seam metrics have a known side. `FULL` edges carry the fidelity
+   metrics (MAE, ΔE00, SSIM, seam step). `AMBIGUOUS` edges are measured and
+   reported apart. `STOP` edges have no ground truth and are counted only.
+4. **Intervals from whole families.** The unit is the page. The judge
+   bootstraps families with `stats.cluster_bootstrap`, once for each method
+   and once for the paired difference against the incumbent on the same
+   pages, with the same seed so the draws pair.
+
+A page is severe when its MAE is more than `2 x incumbent MAE + 2` on the
+same page. The incumbent is `edge_repeat`, and it runs beside every method
+in every pass. The v2.1 oracle over seven methods is gone with the tile
+runner.
+
+## Pre-registration
+
+A scoring pass on the hold-out needs a frozen registration first.
+
+```json
+{
+  "registration_id": "reg_<sha12>",
+  "manifest_sha256": "<corpus state>",
+  "splits_sha256": "<split state>",
+  "holdout": "test",
+  "methods": ["medic_router"],
+  "incumbent": "edge_repeat",
+  "pass_rule": {"kind": "paired_ci", "metric": "mae", "direction": "lower", "level": 0.95},
+  "power": {"effect_mae": 1.0, "sd_family_delta": 0.8, "families_needed": 12, "families_available": 7},
+  "frozen_sha256": "<hash of this file with this field null>"
+}
+```
+
+`registration.freeze()` refuses a second registration for the same
+`(manifest_sha256, holdout)`. `judge.score()` checks the frozen hash, checks
+that the manifest and splits on disk still match, and refuses if a result
+already exists for that registration. Resuming a crashed run continues the
+same pass. A new pass needs a new corpus state or a new hold-out name.
+
+The judge evaluates the pass rule and writes `pass: true` or `false` beside
+the numbers it used. A rule that misses narrowly is written as a miss.
+
+## Growing the corpus
+
+```bash
+python -m bleedbench intake <files or directories>   # copy, hash, probe, contact sheet
+# fill the decision column in _private/review/pii_queue.csv
+python -m bleedbench manifest build                  # families, labels, manifest, splits
+```
+
+`intake` is incremental. Files already hashed are skipped. `manifest build`
+re-clusters families, labels pages that have no label yet, writes the
+manifest, rebuilds the splits, and prints the power line for the hold-out.
+
+The manifest is `_private/manifest.jsonl`, one row per file. Each row holds
+the file hash, the hashed family id, the page count, the review decision,
+and per page the trim size in inches, the bleed inset in inches per edge,
+the scored ring width in pixels, the ground-truth source, the edge class per
+edge, and `art_past_trim` per edge (true when the class is `FULL`). Rows
+that cannot enter the judge say why (`excluded_by_review`, `no_real_bleed`,
+`unverified_trim`). `manifest_sha256` is the SHA-256 of the canonical JSON.
+Registrations and results name it, so a result always points at one corpus
+state.
+
+## Power
+
+`power.families_needed(effect, sd_family_delta)` returns the number of
+families a one-sided paired test at α = 0.05 needs for 80 percent power to
+detect a per-family mean difference of `effect`, using the normal
+approximation with a small-sample correction. `power.mde(n, sd)` is the
+inverse. `power.zero_event_families(target)` returns the smallest family
+count whose Clopper-Pearson upper bound on zero events is at most `target`.
+`sd_family_delta` comes from a dev run. The registration records all of it.
+
+## Privacy and leakage closures from issue #1
+
+- Export. Every leaf object in an exported aggregate that carries a number
+  now carries `n_families >= 5` or is exactly `{"suppressed": true}`.
+  Groups that only hold other objects are not cells. Keys and values share
+  one string allowlist with no whitespace. `census_c0.json` is regenerated
+  so its five bare cells carry `n_families`.
+- Labels. A filler sees trim content only. `sealed()` is the tripwire for
+  in-process fillers. `SubprocessFiller` is the isolation for medic.
+- Gates. `gate.assert_gate_code` was never called. The gate is gone, and the
+  pre-registration replaces its job of fixing the rule before the numbers.
+- Split hygiene. A family never spans dev and test. `splits.load()` refuses
+  a split file built on a different family assignment.
+
+## Splits
+
+Two partitions, `dev` and `test`, assigned by family with the existing
+seeded greedy stratification on (pages, FULL edges, NO_INK edges). A family
+larger than 20 percent of the hold-out is held in `dev` and reported. Only
+pages with a review decision of `include` and a real bleed box (or a
+verified inferred trim) enter a split.
+
+## Tests
+
+Kept from v2.1. Geometry ring masks, CIEDE2000 reference pairs, the
+analytic metric self-tests, classical fills, label raster cases, the
+`sealed()` tripwire, privacy validator, private leakage checks, render
+offset boxes, stats, and the pre-commit guard.
+
+Archived with their modules. Tile placement, the training data sampler, the
+model architectures, the tile runner merge, the aggregate oracle and gate.
+
+New. `test_manifest`, `test_judge` (contract, trim identity, restraint,
+per-strip scoring, resume, sealed, subprocess round trip),
+`test_registration` (freeze, tamper, second registration refused, second
+pass refused), `test_power` (closed form against a simulated check).
+
+## Delivery
+
+One branch, `redesign`. Commits in this order. Archive, splits and export
+guard, manifest, judge, registration and power, intake, docs. Each commit
+passes the public suite. The private suite runs against the live `_private/`
+state before the last commit.
