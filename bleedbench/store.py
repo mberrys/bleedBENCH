@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .config import private_dir
+from .config import bleed_px, private_dir
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -75,6 +75,20 @@ class LabelStore:
 
     def has(self, key: str) -> bool:
         return (self.root / f"{_fn(key)}.json").exists()
+
+
+def band(meta: dict) -> tuple[int, int]:
+    """(b, a) for a stored page, from the stored values or derived from B and the DPI.
+
+    Older input stores predate the stored b/a and only have B and dpi, so derive them: B is
+    band_px(b), hence b = bleed_px(dpi) and a = B - b. No DPI table to rot.
+    """
+    B = meta["B"]
+    b = meta.get("b")
+    if b is None:
+        b = bleed_px(meta["dpi"])
+    a = meta.get("a")
+    return b, (B - b if a is None else a)
 
 
 def _fn(key: str) -> str:

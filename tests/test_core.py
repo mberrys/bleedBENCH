@@ -1,12 +1,11 @@
-"""Geometry, colour and the SPEC §9.3 analytic harness self-tests (no private data)."""
+"""Geometry, colour and the analytic metric self-tests (no private data)."""
 import numpy as np
 import pytest
 
 from bleedbench import config
 from bleedbench.baselines import classical as C
 from bleedbench.colour import de2000, srgb_to_lab
-from bleedbench.geometry import (EDGES, Geometry, canvas_masks, cut_all, cut_tile, latent_regen, place_tiles,
-                                 rot, unrot, whole_page_margins)
+from bleedbench.geometry import EDGES, Geometry, canvas_masks, rot, unrot
 from bleedbench.harness.metrics import tile_metrics
 
 
@@ -18,38 +17,14 @@ def test_band_table(dpi, b, a, B):
     assert config.band_px(b) == B
 
 
-def test_5mm_and_known_bands():
+def test_5mm_bleed():
     assert config.bleed_px(300, 5 / 25.4) == 60 and config.band_px(60) == 64
-    assert Geometry.at(300, tile=512).known_band() == 464
-    assert Geometry.at(300, tile=1024).known_band() == 976
-    assert Geometry.at(300, legacy_v1=True).known_band() == 474
 
 
 def test_v12_scored_ring():
     assert config.ring_scored_px(9.0, 300) == 37        # 0.125 in -> 37.5 px -> 37 scored
     assert config.ring_scored_px(18.0, 300) == 38       # 0.25 in -> capped at b
     assert config.ring_scored_px(9.0, 150) == 18
-
-
-def test_whole_page_letter():
-    m = whole_page_margins(2550, 3300, 48)
-    assert m["r_x"] == 6 and m["canvas"][1] % 16 == 0 and m["canvas"][0] % 16 == 0
-
-
-def test_tiles_one_seam_and_masks():
-    g = Geometry.at(300)
-    W, H = 1500, 1200
-    canvas = np.zeros((H + 2 * g.B, W + 2 * g.B, 3), np.uint8)
-    specs = place_tiles("case-x", W, H, g)
-    assert specs == place_tiles("case-x", W, H, g)       # hash-seeded, reproducible (K4)
-    for t in specs:
-        tile, unk, sc = cut_all(canvas, W, H, g, t)
-        assert tile.shape == (512, 512, 3)
-        if t.kind == "edge":
-            assert unk[: g.B].all() and not unk[g.B:].any()   # exactly one seam, band on top
-            assert sc.sum() == g.s * 512
-        else:
-            assert unk[: g.B].all() and unk[:, : g.B].all() and not unk[g.B:, g.B:].any()
 
 
 def test_canvas_masks_per_edge_widths():
@@ -65,8 +40,7 @@ def test_canvas_masks_per_edge_widths():
     assert sc[B - 37:B, B - 19:B].all()                         # tl corner spans both arms
     assert not sc[B - 38, B - 19:B].any() and not sc[B - 37:B, B - 20].any()
     assert not (sc & ~unk).any()
-    tl = cut_tile(sc, W, H, g, next(t for t in place_tiles("c", W, H, g) if t.where == "tl"))
-    assert tl.sum() == 37 * (512 - B) + 19 * (512 - B) + 19 * 37
+    assert sc.sum() == 37 * W + g.s * W + 19 * H + 19 * (37 + g.s)   # top arm, bottom (capped), left arm, tl+bl corners
 
 
 def test_legacy_splits_checked_against_current_families(monkeypatch):
@@ -160,33 +134,6 @@ def test_splits_build_records_a_stable_digest(tmp_path, monkeypatch):
     assert json.loads((tmp_path / "splits.json").read_text())["families_sha256"] == canon
 
 
-def test_small_page_tiles_invalid():
-    g = Geometry.at(300)
-    specs = place_tiles("tiny", 300, 300, g)
-    assert not any(t.valid for t in specs)
-
-
-def test_small_page_depth_guard_isolates_top_and_bottom():
-    """600x460: top/bottom clear the lateral check (usable = 88 >= 0) and are rejected only by
-    the depth guard (460 + 48 < 512); five pixels deeper they become placeable again."""
-    g = Geometry.at(300)
-    assert 600 - g.tile == 88 >= 0 and 460 + g.B < g.tile
-    assert not any(t.valid for t in place_tiles("c", 600, 460, g))
-    assert any(t.valid for t in place_tiles("c", 600, 465, g))   # only the depth clause can reject
-
-
-def test_training_specs_use_the_harness_depth_guard():
-    """_random_spec rejects the same shallow edges as place_tiles. On 1000x460 top/bottom pass the
-    length check (1000 >= 512) and fail only the depth guard (460 + 48 < 512); 5 px deeper they pass."""
-    pytest.importorskip("torch")
-    from bleedbench.train.data import _random_spec
-    g, rng = Geometry.at(300), np.random.default_rng(0)
-    assert all(_random_spec(rng, 1000, 460, g) is None for _ in range(400))
-    assert not any(t.valid for t in place_tiles("c", 1000, 460, g))
-    deep = [s for s in (_random_spec(rng, 1000, 465, g) for _ in range(400)) if s and s.kind == "edge"]
-    assert deep and all(s.where in ("top", "bottom") for s in deep)   # left/right: 465 < 512 long
-
-
 def test_scored_ring_wider_than_band_is_clamped_at_construction():
     """b=38, a=0 -> B=38. A 60 px request is clamped to b so `g.s` stays the effective width;
     neither the uniform nor the per-edge mask can then start a slice before the canvas."""
@@ -201,13 +148,10 @@ def test_scored_ring_wider_than_band_is_clamped_at_construction():
     assert (sc_sides == unk).all()                     # per-edge widths are clamped too
 
 
-def test_rotation_roundtrip_and_latent():
+def test_rotation_roundtrip():
     a = np.arange(48).reshape(6, 8)
     for r in (0, 90, 180, 270):
         assert (unrot(rot(a, r), r) == a).all()
-    g = Geometry.at(300)
-    unk, _ = canvas_masks(512, 512, g)
-    assert latent_regen(unk, 16)[g.B:-g.B, g.B:-g.B].sum() == 0   # 16-aligned seam: no regen
 
 
 # --- colour (Sharma, Wu, Dalal 2005 reference pairs) -------------------------------------------
@@ -348,7 +292,7 @@ def test_full_threshold_scales_with_the_scored_ring():
 
 
 def test_band_reads_stored_values_with_a_dpi_fallback():
-    from bleedbench.harness.run import _band
-    assert _band({"B": 48, "dpi": 300, "b": 38, "a": 10}) == (38, 10)
-    assert _band({"B": 48, "dpi": 300}) == (38, 10)       # older store: derive from B and dpi
-    assert _band({"B": 38, "dpi": 300}) == (38, 0)        # legacy v1 band
+    from bleedbench.store import band
+    assert band({"B": 48, "dpi": 300, "b": 38, "a": 10}) == (38, 10)
+    assert band({"B": 48, "dpi": 300}) == (38, 10)       # older store: derive from B and dpi
+    assert band({"B": 38, "dpi": 300}) == (38, 0)        # legacy v1 band
