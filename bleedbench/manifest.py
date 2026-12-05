@@ -1,0 +1,163 @@
+"""The corpus manifest: one row per file, versioned by content hash.
+
+`_private/manifest.jsonl` joins the inventory, the family clustering, the page probe, the labels,
+the review decisions and the splits into one description of the corpus state. A row holds the
+file hash, the hashed family id, the page count, the review decision, and per page the trim size
+in inches, the bleed inset in inches per edge, the scored ring width in pixels, the ground-truth
+source, the edge class per edge, whether the art runs past the trim, and why the page can or
+cannot enter the judge.
+
+`manifest_sha256` is the SHA-256 of the canonical JSON of all rows. Registrations and results
+name it, so a result always points at one corpus state. `summary()` is the exportable counts
+file (k-anonymous); the manifest itself carries relative paths and never leaves the machine.
+"""
+from __future__ import annotations
+
+import collections
+import hashlib
+import json
+
+from . import families as F
+from . import splits as S
+from .config import AGGREGATES, private_dir
+from .geometry import EDGES
+from .ingest import inventory, probe, review
+from .label import pipeline as LP
+from .privacy import K_ANON_FAMILIES, write_export
+
+VERSION = 3
+PATH = "manifest.jsonl"
+SUMMARY = "manifest_summary.json"
+# Art runs past the trim when the ring carries ink beyond the first pixel (FULL or AMBIGUOUS).
+PAST_TRIM = ("FULL", "AMBIGUOUS")
+
+
+def _bleed_in(label: dict, page: dict) -> dict | None:
+    """BleedBox inset per edge in inches, from the label flags (dict) or the probe (list)."""
+    if page.get("kind") != "pdf":
+        return None
+    pt = label.get("flags", {}).get("bleed_pt")
+    if isinstance(pt, dict):
+        return {e: round(pt[e] / 72.0, 4) for e in EDGES}
+    pt = page.get("bleed_pt")
+    if pt:
+        names = ("left", "top", "right", "bottom")                 # probe._inset order
+        return {e: round(v / 72.0, 4) for e, v in zip(names, pt)}
+    return None
+
+
+def rows() -> list[dict]:
+    """Build every row from the current private state (no pixels are read)."""
+    inv = inventory.load()
+    fam = F.load()
+    probes = {p["page_key"]: p for p in probe.load()}
+    labels = {r["page_key"]: r for r in LP.load()}
+    dec = review.decisions()
+    split = S.load()
+    verified = S._verified_inferred()
+    out = []
+    for rec in inv:
+        if rec.get("dup_of") or rec["ext"] not in inventory.PRINT_EXT:
+            continue
+        pages = []
+        for pk, p in probes.items():
+            if p["sha256"] != rec["sha256"]:
+                continue
+            lab = labels.get(pk)
+            row = {"page_key": pk, "page_index": p["page_index"], "kind": p["kind"],
+                   "trim_in": p.get("trim_in"), "bleed_in": _bleed_in(lab or {}, p)}
+            if lab and "edges" in lab:
+                cls = {e["edge"]: e["class"] for e in lab["edges"]}
+                row.update({
+                    "dpi": lab["dpi"],
+                    "gt_source": lab["gt_source"],
+                    "edge_class": cls,
+                    "scored_px": {e["edge"]: e["scored_px"] for e in lab["edges"]},
+                    "invalid": sorted({r for e in lab["edges"] for r in e["invalid"]}),
+                    "art_past_trim": {e: cls[e] in PAST_TRIM for e in EDGES},
+                    "eligibility": S.eligibility(lab, dec.get(rec["sha256"]), verified),
+                    "split": split.get(pk, {}).get("split"),
+                })
+            else:
+                row.update({"gt_source": p.get("gt_candidate"), "eligibility": "unlabelled", "split": None})
+            pages.append(row)
+        pages.sort(key=lambda r: r["page_index"])
+        out.append({
+            "manifest_version": VERSION,
+            "sha256": rec["sha256"], "relpath": rec["relpath"], "ext": rec["ext"], "bytes": rec["bytes"],
+            "family_id": fam.get(rec["sha256"]),
+            "review": dec.get(rec["sha256"], "unreviewed"),
+            "n_pages": len(pages), "pages": pages,
+        })
+    out.sort(key=lambda r: r["sha256"])
+    return out
+
+
+def canonical(rows: list[dict]) -> bytes:
+    """Rows sorted by file hash and pages by index, so the digest does not depend on input order."""
+    ordered = [{**r, "pages": sorted(r["pages"], key=lambda p: p["page_index"])} for r in sorted(rows, key=lambda r: r["sha256"])]
+    return json.dumps(ordered, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def sha(rows: list[dict]) -> str:
+    return hashlib.sha256(canonical(rows)).hexdigest()
+
+
+def build() -> dict:
+    r = rows()
+    lines = [json.dumps(row, sort_keys=True, ensure_ascii=False) for row in r]
+    (private_dir() / PATH).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    s = summary(r)
+    write_export(s, AGGREGATES / SUMMARY)
+    return s
+
+
+def load() -> list[dict]:
+    text = (private_dir() / PATH).read_text(encoding="utf-8")
+    return [json.loads(l) for l in text.splitlines() if l.strip()]
+
+
+def check() -> dict:
+    """Compare the manifest on disk with the state it would be rebuilt from."""
+    path = private_dir() / PATH
+    if not path.exists():
+        return {"ok": False, "reason": "missing"}
+    on_disk = sha(load())
+    now = sha(rows())
+    return {"ok": on_disk == now, "manifest_sha256": on_disk, "current_sha256": now}
+
+
+def summary(rows: list[dict]) -> dict:
+    """Exportable counts. Every cell names the families behind it or is suppressed."""
+    fams = lambda pred: len({r["family_id"] for r in rows if pred(r)})
+    n_all = fams(lambda r: True)
+    out = {"protocol": "bleedbench-v3", "manifest_version": VERSION, "manifest_sha256": sha(rows)}
+    if n_all < K_ANON_FAMILIES:
+        out["files"] = out["pages"] = out["edges_usable"] = {"suppressed": True}
+        return out
+    files_in = [r for r in rows if r["review"] == "include"]
+    out["files"] = {"total": len(rows), "reviewed_in": len(files_in), "n_families": n_all,
+                    "by_review": _cells((r["review"], r["family_id"]) for r in rows)}
+    pages = [(r, p) for r in rows for p in r["pages"]]
+    usable = [(r, p) for r, p in pages if p.get("eligibility") == S.USABLE]
+    out["pages"] = {"total": len(pages),
+                    "usable": _cells(("usable", r["family_id"]) for r, _ in usable).get("usable", {"suppressed": True}),
+                    "n_families": n_all,
+                    "by_gt_source": _cells((p.get("gt_source"), r["family_id"]) for r, p in pages),
+                    "by_eligibility": _cells((p.get("eligibility"), r["family_id"]) for r, p in pages)}
+    out["edges_usable"] = _cells(
+        [(cls, r["family_id"]) for r, p in usable for cls in p["edge_class"].values()]
+        + [("art_past_trim" if v else "ends_at_trim_or_paper", r["family_id"])
+           for r, p in usable for v in p["art_past_trim"].values()])
+    out["splits"] = _cells((p["split"], r["family_id"]) for r, p in usable if p["split"])
+    return out
+
+
+def _cells(pairs) -> dict:
+    """{key: {n: items, n_families: families}} per key, or a suppressed marker under k families."""
+    items, fams = collections.Counter(), collections.defaultdict(set)
+    for key, fam in pairs:
+        items[key] += 1
+        fams[key].add(fam)
+    return {str(k): ({"n": items[k], "n_families": len(fams[k])} if len(fams[k]) >= K_ANON_FAMILIES
+                     else {"suppressed": True}) for k in sorted(items, key=str)}

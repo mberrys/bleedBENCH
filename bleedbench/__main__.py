@@ -41,11 +41,27 @@ def _init_salt(args) -> None:
     print("salt at", init_salt())
 
 
+def _manifest_build(args) -> None:
+    from . import manifest
+    s = manifest.build()
+    print(f"manifest {s['manifest_sha256'][:12]}  files {s['files']['total']}  "
+          f"usable pages {s['pages']['usable']}  summary -> aggregates/{manifest.SUMMARY}")
+
+
+def _manifest_check(args) -> int:
+    from . import manifest
+    c = manifest.check()
+    print("manifest current" if c["ok"] else f"manifest stale: {c}")
+    return 0 if c["ok"] else 1
+
+
 COMMANDS = {
     "init-salt": (_init_salt, "create the private HMAC salt (outside the repo)"),
     "ingest": (_ingest, "inventory corpus, extract archives, hash files"),
     "probe": (_probe, "probe pages, apply exclusions, write the PII review queue"),
     "review": (_review, "build the private contact sheet; report review progress"),
+    "manifest-build": (_manifest_build, "write _private/manifest.jsonl and aggregates/manifest_summary.json"),
+    "manifest-check": (_manifest_check, "exit 1 when the manifest no longer matches the private state"),
 }
 
 
@@ -58,8 +74,8 @@ def main(argv: list[str] | None = None) -> int:
             sp.add_argument("--accept-suggested", action="store_true",
                             help="after looking at the sheet: copy suggestions into empty decisions")
     args = ap.parse_args(argv)
-    COMMANDS[args.cmd][0](args)
-    return 0
+    rc = COMMANDS[args.cmd][0](args)
+    return 0 if rc is None else rc
 
 
 if __name__ == "__main__":
