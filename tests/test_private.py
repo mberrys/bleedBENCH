@@ -21,10 +21,12 @@ def test_no_family_spans_splits(S):
     assert all(len(v) == 1 for v in seen.values())
 
 
-def test_real_gt_never_in_train(S):
+def test_splits_are_dev_or_test_with_real_gt_only(S):
+    from bleedbench import splits
+    assert set(splits.PARTS) == {"dev", "test"}
     for r in S.values():
-        if r["split"].startswith(("train", "gate")):
-            assert r["gt_source"] not in ("real_bleedbox", "inferred_trim")
+        assert r["split"] in splits.PARTS
+        assert r["gt_source"] in splits.REAL_SOURCES
 
 
 def test_no_near_duplicate_across_splits(S):

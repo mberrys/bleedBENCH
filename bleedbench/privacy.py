@@ -55,8 +55,9 @@ def validate_export(obj: Any, where: str = "$") -> None:
     """Reject anything that is not a plain aggregate.
 
     Rules: no key that suggests a path/name/free text; keys and values must pass the same
-    string allowlist; a suppressed cell holds exactly {"suppressed": true}; every dict that
-    carries `n_families` must have it >= K_ANON_FAMILIES.
+    string allowlist; a suppressed cell holds exactly {"suppressed": true}; every leaf object
+    (all values scalar) that carries a number is a cell and must carry `n_families >=
+    K_ANON_FAMILIES`, unless it is listed in _META_KEYS.
     """
     if isinstance(obj, dict):
         if obj.get("suppressed") is True:
@@ -64,6 +65,12 @@ def validate_export(obj: Any, where: str = "$") -> None:
                 raise ExportViolation(f"{where}: suppressed cell carries extra fields {sorted(obj)}")
         elif "suppressed" in obj:
             raise ExportViolation(f"{where}: suppressed must be exactly True")
+        leaf = all(not isinstance(v, (dict, list)) for v in obj.values())
+        numeric = any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in obj.values())
+        if leaf and numeric and not obj.get("suppressed"):
+            if not _is_meta(where) and (not isinstance(obj.get("n_families"), int)
+                                        or obj["n_families"] < K_ANON_FAMILIES):
+                raise ExportViolation(f"{where}: numeric cell without n_families >= {K_ANON_FAMILIES}")
         if "n_families" in obj and not obj.get("suppressed"):
             nf = obj["n_families"]
             if not isinstance(nf, int) or nf < K_ANON_FAMILIES:
@@ -93,6 +100,13 @@ def _check_string(s: str, where: str) -> None:
 
 # Keys that look sensitive by regex but are fixed vocabulary in our schema.
 _KEY_ALLOW = {"filetype", "profile_name"}
+# Leaf objects that describe method, not a population, so k-anonymity does not apply to them.
+# Matched on the last path segment.
+_META_KEYS = {"method"}
+
+
+def _is_meta(where: str) -> bool:
+    return where.rsplit(".", 1)[-1] in _META_KEYS
 
 
 def suppress(cell: dict, n_families: int) -> dict:

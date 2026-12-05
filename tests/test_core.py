@@ -78,7 +78,7 @@ def test_splits_load_digest_tamper_and_legacy(tmp_path, monkeypatch):
     monkeypatch.setattr(FAM, "private_dir", lambda *p: tmp_path.joinpath(*p))
     fam = {"s1": "fam_x", "s2": "fam_y"}
     (tmp_path / "families.json").write_text(json.dumps(fam, indent=0))
-    rows = [{"page_key": "a", "family": "fam_x", "split": "val"},
+    rows = [{"page_key": "a", "family": "fam_x", "split": "dev"},
             {"page_key": "b", "family": "fam_y", "split": "test"}]
     canon = hashlib.sha256(json.dumps(fam, sort_keys=True).encode()).hexdigest()
 
@@ -102,8 +102,8 @@ def test_splits_load_digest_tamper_and_legacy(tmp_path, monkeypatch):
     (tmp_path / "families.json").write_text(json.dumps({"s1": "fam_x", "s2": "fam_x"}, indent=0))
     monkeypatch.setattr(splits.LP, "load", lambda: [{"page_key": "a", "sha256": "s1"},
                                                     {"page_key": "b", "sha256": "s2"}])
-    legacy = [{"page_key": "a", "family": "fam_x", "split": "val"},
-              {"page_key": "b", "family": "fam_x", "split": "val"}]
+    legacy = [{"page_key": "a", "family": "fam_x", "split": "dev"},
+              {"page_key": "b", "family": "fam_x", "split": "dev"}]
     (tmp_path / "splits.json").write_text(json.dumps({"seed": "s", "pages": legacy}))
     with pytest.warns(UserWarning):
         got = splits.load()
@@ -112,6 +112,13 @@ def test_splits_load_digest_tamper_and_legacy(tmp_path, monkeypatch):
     write_splits(canon)
     (tmp_path / "families.json").unlink()
     with pytest.raises(splits.StaleSplits, match="families.json is missing"):
+        splits.load()
+    # a digest-carrying file with a partition name from an older protocol is refused, not reused
+    (tmp_path / "families.json").write_text(json.dumps(fam, indent=0))
+    write_splits(canon)
+    (tmp_path / "splits.json").write_text(json.dumps({"seed": "s", "families_sha256": canon,
+                                                    "pages": [dict(rows[0], split="val")]}))
+    with pytest.raises(splits.StaleSplits, match="other than dev/test"):
         splits.load()
 
 
@@ -125,11 +132,13 @@ def test_splits_build_records_a_stable_digest(tmp_path, monkeypatch):
     (tmp_path / "families.json").write_text(json.dumps(fam, indent=0))
     monkeypatch.setattr(splits, "usable_pages", lambda: [
         {"page_key": "a", "sha256": "s1", "family": "fam_a", "gt_source": "real_bleedbox",
-         "stop": 2, "full": 1},
-        {"page_key": "b", "sha256": "s2", "family": "fam_b", "gt_source": "pseudo",
-         "stop": 1, "full": 0}])
+         "full": 2, "no_ink": 1},
+        {"page_key": "b", "sha256": "s2", "family": "fam_b", "gt_source": "real_bleedbox",
+         "full": 1, "no_ink": 0}])
     first, second = splits.build(), splits.build()
     assert first["sha256"] == second["sha256"]         # two consecutive builds agree
+    assert {r["split"] for r in splits.load().values()} == {"dev", "test"}   # one family each
+    assert first["cap_waived"]                                   # two families cannot fill a capped hold-out
     canon = hashlib.sha256(json.dumps(fam, sort_keys=True).encode()).hexdigest()
     assert json.loads((tmp_path / "splits.json").read_text())["families_sha256"] == canon
 
@@ -296,3 +305,17 @@ def test_band_reads_stored_values_with_a_dpi_fallback():
     assert band({"B": 48, "dpi": 300, "b": 38, "a": 10}) == (38, 10)
     assert band({"B": 48, "dpi": 300}) == (38, 10)       # older store: derive from B and dpi
     assert band({"B": 38, "dpi": 300}) == (38, 0)        # legacy v1 band
+
+
+def test_eligibility_names_why_a_page_stays_out():
+    from bleedbench.splits import eligibility
+    real = {"page_key": "p", "gt_source": "real_bleedbox"}
+    pseudo = {"page_key": "p", "gt_source": "pseudo"}
+    inferred = {"page_key": "p", "gt_source": "inferred_trim"}
+    assert eligibility(real, "include", set()) == "usable"
+    assert eligibility(inferred, "include", {"p"}) == "usable"
+    assert eligibility(inferred, "include", set()) == "unverified_trim"
+    assert eligibility(pseudo, "include", set()) == "no_real_bleed"
+    assert eligibility(real, "exclude", set()) == "excluded_by_review"
+    assert eligibility(real, None, set()) == "excluded_by_review"
+    assert eligibility(real, "include_no_export", set()) == "include_no_export"
