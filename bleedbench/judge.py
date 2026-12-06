@@ -180,9 +180,21 @@ def _pins_sha(pins) -> str:
     return ":pins:" + h.hexdigest()
 
 
+def _unwrap(fn):
+    """A Python filler under its partials: each partial's [args, keywords] from the outside in,
+    the callable they wrap, and what carries its settings (the instance a method is bound to,
+    else the callable itself)."""
+    args = []
+    while isinstance(fn, functools.partial):
+        args.append([fn.args, fn.keywords])
+        fn = fn.func
+    bound = inspect.ismethod(fn) and not inspect.isclass(fn.__self__)
+    return args, fn, fn.__self__ if bound else fn
+
+
 def _source_sha(fn) -> str:
     """A digest of the source file that defines a Python filler (through partials and wrappers)."""
-    target = inspect.unwrap(getattr(fn, "func", fn))
+    target = inspect.unwrap(_unwrap(fn)[1])
     try:
         src = inspect.getsourcefile(target if inspect.isroutine(target) else type(target))
     except TypeError:
@@ -214,25 +226,23 @@ def _stable(v, depth: int = 0) -> str:
 
 
 def _config(fn) -> str:
-    """A Python filler's configuration: its `version` attribute (or its instance's, for a bound
-    method) when it declares one; otherwise the arguments of a partial and the attributes of a
-    callable object or of the instance a method is bound to. A plain function or a closure has
-    none that can be read safely, so give it a `version` when it carries settings."""
-    bound = inspect.ismethod(fn) and not inspect.isclass(fn.__self__)
+    """A Python filler's configuration. A `version` on the filler itself wins. Otherwise it is
+    every partial's arguments plus, for what the partials wrap, its `version` (or its instance's,
+    for a bound method) or else the attributes of the callable object or bound instance. A plain
+    function or a closure has no attributes that can be read safely, so give it a `version` when
+    it carries settings."""
     v = getattr(fn, "version", None)
-    if v is None and bound:
-        v = getattr(fn.__self__, "version", None)
     if v is not None:
         return "version:" + str(v)
-    parts = []
-    while isinstance(fn, functools.partial):
-        parts.append(_stable([fn.args, fn.keywords]))
-        fn = fn.func
-        bound = inspect.ismethod(fn) and not inspect.isclass(fn.__self__)
-    if bound:
-        parts.append(_stable(fn.__self__))
-    elif not inspect.isroutine(fn):
-        parts.append(_stable(fn))
+    args, inner, owner = _unwrap(fn)
+    v = getattr(owner, "version", None)
+    if v is not None and not args:
+        return "version:" + str(v)
+    parts = [_stable(a) for a in args]
+    if v is not None:
+        parts.append("version:" + str(v))
+    elif owner is not inner or not inspect.isroutine(inner):
+        parts.append(_stable(owner))
     return "config:" + hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16] if parts else ""
 
 
@@ -240,16 +250,17 @@ def identity(name: str, fn: Filler) -> str:
     """What a run records for each method, so it never resumes rows from another implementation:
     an external filler by its command, the files it names and its pins; a Python filler by its
     name, the source file that defines it, its configuration (`version`, or a partial's
-    arguments and an object's attributes) and its `pins` attribute (or its instance's, for a
-    bound method) if it has one. Code it imports from elsewhere is only seen when pinned."""
+    arguments and an object's attributes) and its `pins` attribute (or, under partials, that of
+    the callable or bound instance they wrap) if it has one. Code it imports from elsewhere is
+    only seen when pinned."""
     if isinstance(fn, SubprocessFiller):
         return fn.identity()
     kind = f"classical:{name}" if PAGE_FILLERS.get(name) is fn else \
         f"python:{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', type(fn).__qualname__)}"
     cfg = _config(fn)
     pins = getattr(fn, "pins", None)
-    if pins is None and inspect.ismethod(fn):
-        pins = getattr(fn.__self__, "pins", None)
+    if pins is None:
+        pins = getattr(_unwrap(fn)[2], "pins", None)
     return f"{kind}:{_source_sha(fn)}" + (f":{cfg}" if cfg else "") + _pins_sha(pins or ())
 
 

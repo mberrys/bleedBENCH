@@ -248,7 +248,8 @@ recorded by its name, the source file that defines it, its configuration
 and its `pins` attribute. The configuration is its `version` attribute when
 it declares one (for a bound method, its instance's). Otherwise it is a
 partial's arguments and the attributes of a callable object or of the
-instance a method is bound to (arrays by content). A closure's captured settings
+instance a method is bound to (arrays by content). Partials are looked
+through: what they wrap still brings its `version`, attributes and `pins`. A closure's captured settings
 cannot be read, so a closure that carries any needs a `version`. Nothing can see code or weights a command loads on its own, so a
 filler that loads any must pin them; an unpinned change resumes as if
 nothing changed.

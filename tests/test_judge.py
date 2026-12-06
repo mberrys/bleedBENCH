@@ -328,6 +328,40 @@ def test_a_bound_method_carries_its_instance_configuration(tmp_path):
     assert [r["method"] for r in rows] == [INCUMBENT, "m"]                          # the same settings resume
 
 
+def test_a_bound_method_under_partials_keeps_its_instance(tmp_path):
+    import functools
+
+    class Fill:
+        def __init__(self, gain):
+            self.gain = gain
+
+        def fill(self, page, trim, bleed_px, scale=1):
+            return PAGE_FILLERS[INCUMBENT](page, trim, bleed_px)
+
+    wrap = lambda f: functools.partial(functools.partial(f, scale=1))               # nested partials
+    assert judge.identity("w", wrap(Fill(1).fill)) == judge.identity("w", wrap(Fill(1).fill))
+    assert judge.identity("w", wrap(Fill(1).fill)) != judge.identity("w", wrap(Fill(2).fill))
+    assert judge._source_sha(wrap(Fill(1).fill)) == judge._source_sha(Fill(1).fill)  # this file, not functools'
+    v1, v2 = Fill(1), Fill(1)
+    v1.version, v2.version = "r1", "r2"
+    assert judge.identity("w", wrap(v1.fill)) != judge.identity("w", wrap(v2.fill))  # the instance's version
+    assert judge.identity("w", functools.partial(v1.fill, scale=1)) != \
+        judge.identity("w", functools.partial(v1.fill, scale=2))                    # beside the arguments
+    weights = tmp_path / "w.bin"
+    weights.write_bytes(b"a")
+    v1.pins = [weights]
+    before = judge.identity("w", wrap(v1.fill))
+    weights.write_bytes(b"b")                                                       # the instance's pins
+    assert judge.identity("w", wrap(v1.fill)) != before
+    ins, lab, _ = put_page(tmp_path, "p:9")
+    root = tmp_path / "rw"
+    judge.run("rw", ["p:9"], {"w": wrap(Fill(1).fill)}, _split(["p:9"]), inputs=ins, labels=lab, root=root)
+    with pytest.raises(judge.StaleRun, match="another implementation"):
+        judge.run("rw", ["p:9"], {"w": wrap(Fill(2).fill)}, _split(["p:9"]), inputs=ins, labels=lab, root=root)
+    rows = judge.run("rw", ["p:9"], {"w": wrap(Fill(1).fill)}, _split(["p:9"]), inputs=ins, labels=lab, root=root)
+    assert [r["method"] for r in rows] == [INCUMBENT, "w"]
+
+
 def test_subprocess_filler_that_writes_nothing_breaks_the_contract(tmp_path):
     ins, lab, _ = put_page(tmp_path, "p:7")
     script = tmp_path / "nothing.py"
