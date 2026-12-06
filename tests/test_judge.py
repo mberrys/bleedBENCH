@@ -300,6 +300,34 @@ def test_a_python_fillers_configuration_is_part_of_its_identity():
     assert judge.identity("f", versioned).endswith(":version:medic-2.3")
 
 
+def test_a_bound_method_carries_its_instance_configuration(tmp_path):
+    class Fill:
+        def __init__(self, gain):
+            self.gain = gain
+
+        def fill(self, page, trim, bleed_px):
+            return PAGE_FILLERS[INCUMBENT](page, trim, bleed_px)
+
+    assert judge.identity("m", Fill(1).fill) == judge.identity("m", Fill(1).fill)
+    assert judge.identity("m", Fill(1).fill) != judge.identity("m", Fill(2).fill)
+    v = Fill(1)
+    v.version = "r7"
+    assert judge.identity("m", v.fill).endswith(":version:r7")
+    weights = tmp_path / "w.bin"
+    weights.write_bytes(b"a")
+    v.pins = [weights]
+    before = judge.identity("m", v.fill)
+    weights.write_bytes(b"b")                                                       # the instance's pins count
+    assert judge.identity("m", v.fill) != before
+    ins, lab, _ = put_page(tmp_path, "p:8")
+    root = tmp_path / "rb"
+    judge.run("rb", ["p:8"], {"m": Fill(1).fill}, _split(["p:8"]), inputs=ins, labels=lab, root=root)
+    with pytest.raises(judge.StaleRun, match="another implementation"):           # other settings, same method
+        judge.run("rb", ["p:8"], {"m": Fill(2).fill}, _split(["p:8"]), inputs=ins, labels=lab, root=root)
+    rows = judge.run("rb", ["p:8"], {"m": Fill(1).fill}, _split(["p:8"]), inputs=ins, labels=lab, root=root)
+    assert [r["method"] for r in rows] == [INCUMBENT, "m"]                          # the same settings resume
+
+
 def test_subprocess_filler_that_writes_nothing_breaks_the_contract(tmp_path):
     ins, lab, _ = put_page(tmp_path, "p:7")
     script = tmp_path / "nothing.py"

@@ -246,8 +246,9 @@ recorded by its command, the content of the files the command names, and
 every file or folder pinned with `--pin NAME=PATH`. A Python filler is
 recorded by its name, the source file that defines it, its configuration
 and its `pins` attribute. The configuration is its `version` attribute when
-it declares one. Otherwise it is a partial's arguments and a callable
-object's attributes (arrays by content). A closure's captured settings
+it declares one (for a bound method, its instance's). Otherwise it is a
+partial's arguments and the attributes of a callable object or of the
+instance a method is bound to (arrays by content). A closure's captured settings
 cannot be read, so a closure that carries any needs a `version`. Nothing can see code or weights a command loads on its own, so a
 filler that loads any must pin them; an unpinned change resumes as if
 nothing changed.
