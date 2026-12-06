@@ -163,6 +163,16 @@ def test_a_stopped_re_extraction_keeps_the_old_member(private, monkeypatch):
     assert path.read_bytes() == b"%PDF-x" and not list(path.parent.glob("*.part"))
 
 
+def test_a_member_named_like_a_temporary_file_survives(private):
+    from pathlib import Path
+    corpus = private / "corpus"
+    corpus.mkdir()
+    (corpus / "pack.zip").write_bytes(_zip({"x.pdf.part": b"%PDF-part", "x.pdf": b"%PDF-x"}))
+    rows = {Path(r["abspath"]).name: Path(r["abspath"]) for r in inventory.build(corpus) if "abspath" in r}
+    assert rows["x.pdf.part"].read_bytes() == b"%PDF-part" and rows["x.pdf"].read_bytes() == b"%PDF-x"
+    assert sorted(p.name for p in rows["x.pdf"].parent.iterdir()) == ["x.pdf", "x.pdf.part"]
+
+
 def test_a_nested_archive_changed_on_disk_lists_its_live_members(private):
     corpus = private / "corpus"
     corpus.mkdir()

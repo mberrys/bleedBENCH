@@ -191,10 +191,14 @@ run can touch a registered hold-out, and the preflight page is a dev page.
 `registration.freeze()` refuses a second registration for the same corpus
 state; its duplicate check and its write hold one lock, and the file appears
 complete or not at all. `judge.score()` checks the frozen hash, checks that
-the manifest and splits on disk still match after it reads the split, checks
+the manifest and splits on disk still match after it reads the split, copies
 the hold-out's input and label files (canvas, metadata, GT, padding mask,
-labels) against the frozen `artifacts_sha256`, and refuses if a result
-already exists for that registration. A second process on the same
+labels) into the pass folder, checks the copies against the frozen
+`artifacts_sha256` and scores from them, so a store write after the check
+cannot reach the pass. It refuses if a result already exists for that
+registration. Changed hold-out files are restored, not re-registered: the
+same corpus state cannot be registered twice, so an intended change goes
+through a rebuilt manifest first. A second process on the same
 registration is refused while the first holds the pass; the operating
 system drops that lock if the first one dies, so a crashed pass resumes.
 Resuming continues the same pass with the same filler implementations. A
@@ -208,7 +212,7 @@ corpus that is 13 of the 18 hold-out families, and 5 of the 16 dev families.
 Before touching the hold-out, `score` runs every filler on one dev page.
 A filler that cannot produce a bled page there (a mistyped command, a
 crash) stops the pass, so it cannot fail every hold-out page and spend the
-registration.
+registration. A split with no page outside the hold-out stops the pass too.
 
 The judge evaluates the pass rule and writes `pass: true` or `false` beside
 the numbers it used, in the result's `verdict`, next to the paired cell for
@@ -240,12 +244,13 @@ old splits. A dev run scores the dev split as often as you like and reports
 `register`. A run ID resumes: repeating `--dev dev1` scores only the
 (page, filler) pairs it has not scored yet, so each filler revision needs a
 new run ID. `<run>/fillers.json` records each filler, and the run refuses
-to resume with another implementation, or once the split moved under it, so
-a stale run ID fails rather than reporting old rows. An external filler is
+to resume with another implementation while it holds any row of that
+method, whichever pages a call asks for, or once the split moved under it,
+so a stale run ID fails rather than reporting old rows. An external filler is
 recorded by its command, the content of the files the command names, and
 every file or folder pinned with `--pin NAME=PATH`. A Python filler is
-recorded by its name, the source file that defines it, its configuration
-and its `pins` attribute. The configuration is its `version` attribute when
+recorded by the module, name and first line of the code under its partials,
+the source file that defines it, its configuration and its `pins` attribute. The configuration is its `version` attribute when
 it declares one (for a bound method, its instance's). Otherwise it is a
 partial's arguments and the attributes of a callable object or of the
 instance a method is bound to (arrays by content). Partials are looked

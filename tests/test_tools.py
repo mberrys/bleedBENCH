@@ -36,3 +36,16 @@ def test_tokens_are_found_in_any_text_format():
     m._content = lambda rel, from_index: b'{"client": "ACME Corp"}\n'
     for rel in ["data/rows.jsonl", "notes.yaml", "x.tsv", "Makefile"]:
         assert m.check([rel]) == [f"{rel}: contains 1 private token(s)"], rel
+
+
+def test_the_token_list_lives_in_the_configured_private_folder(tmp_path, monkeypatch, capsys):
+    m = _load()
+    monkeypatch.setenv("BLEEDBENCH_PRIVATE", str(tmp_path))
+    assert m.token_file() == tmp_path / "tokens.txt"
+    m._content = lambda rel, from_index: b"a note about ACME\n"
+    assert m.main(["notes.md"]) == 0
+    assert "NOTE no token list" in capsys.readouterr().out          # a missing list is reported
+    (tmp_path / "tokens.txt").write_text("# clients\nacme\n", encoding="utf-8")
+    assert m.main(["notes.md"]) == 1
+    out = capsys.readouterr().out
+    assert "NOTE" not in out and "contains 1 private token(s)" in out

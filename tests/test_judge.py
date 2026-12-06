@@ -362,6 +362,35 @@ def test_a_bound_method_under_partials_keeps_its_instance(tmp_path):
     assert [r["method"] for r in rows] == [INCUMBENT, "w"]
 
 
+def _fill_a(page, trim, bleed_px, k=0):
+    return PAGE_FILLERS[INCUMBENT](page, trim, bleed_px)
+
+
+def _fill_b(page, trim, bleed_px, k=0):
+    return PAGE_FILLERS["stretch"](page, trim, bleed_px)
+
+
+def test_partials_of_two_functions_in_one_file_stay_apart():
+    import functools
+    a, b = functools.partial(_fill_a, k=1), functools.partial(_fill_b, k=1)
+    assert judge.identity("p", a) != judge.identity("p", b)                       # same file, same arguments
+    assert judge.identity("p", a) == judge.identity("p", functools.partial(_fill_a, k=1))
+    la, lb = (lambda page, trim, bleed_px: page), \
+        (lambda page, trim, bleed_px: page)
+    assert judge.identity("l", la) != judge.identity("l", lb)                     # two lambdas of one scope
+
+
+def test_a_call_for_no_pages_cannot_swap_a_method(tmp_path):
+    ins, lab, _ = put_page(tmp_path, "p:7")
+    root, split = tmp_path / "rs", _split(["p:7", "p:other"])
+    judge.run("rs", ["p:7"], {"m": _fill_a}, split, inputs=ins, labels=lab, root=root)
+    for keys in ([], ["p:other"]):                                                # no pages, or other pages
+        with pytest.raises(judge.StaleRun, match="another implementation"):
+            judge.run("rs", keys, {"m": _fill_b}, split, inputs=ins, labels=lab, root=root)
+    rows = judge.run("rs", ["p:7"], {"m": _fill_a}, split, inputs=ins, labels=lab, root=root)
+    assert [r["method"] for r in rows] == [INCUMBENT, "m"]                          # the same one resumes
+
+
 def test_subprocess_filler_that_writes_nothing_breaks_the_contract(tmp_path):
     ins, lab, _ = put_page(tmp_path, "p:7")
     script = tmp_path / "nothing.py"

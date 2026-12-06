@@ -235,4 +235,6 @@ def check_artifacts(reg: dict, digest_now: str) -> None:
     """The hold-out's input and label files must be the ones the registration froze."""
     if reg.get("artifacts_sha256") != digest_now:
         raise StaleState(f"the hold-out's input or label files changed since {reg['registration_id']} was "
-                         "frozen (or it predates the artifact digest); register again")
+                         "frozen (or it predates the artifact digest). Restore the frozen files. If the "
+                         "corpus changed on purpose, rebuild the manifest so it records the new state, "
+                         "then register that state; the unchanged state cannot be registered twice")

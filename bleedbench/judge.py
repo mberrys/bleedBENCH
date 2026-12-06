@@ -246,6 +246,16 @@ def _config(fn) -> str:
     return "config:" + hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16] if parts else ""
 
 
+def _where(fn) -> str:
+    """The module, qualified name and first line of the code under a filler's partials and
+    wrappers, so two functions wrapped alike, or two lambdas of one scope, stay apart."""
+    inner = inspect.unwrap(_unwrap(fn)[1])
+    obj = inner if inspect.isroutine(inner) else type(inner)
+    code = getattr(inner, "__code__", None)
+    return f"{getattr(obj, '__module__', '?')}.{getattr(obj, '__qualname__', '?')}" + \
+        (f"@{code.co_firstlineno}" if code is not None else "")
+
+
 def identity(name: str, fn: Filler) -> str:
     """What a run records for each method, so it never resumes rows from another implementation:
     an external filler by its command, the files it names and its pins; a Python filler by its
@@ -255,8 +265,7 @@ def identity(name: str, fn: Filler) -> str:
     only seen when pinned."""
     if isinstance(fn, SubprocessFiller):
         return fn.identity()
-    kind = f"classical:{name}" if PAGE_FILLERS.get(name) is fn else \
-        f"python:{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', type(fn).__qualname__)}"
+    kind = f"classical:{name}" if PAGE_FILLERS.get(name) is fn else f"python:{_where(fn)}"
     cfg = _config(fn)
     pins = getattr(fn, "pins", None)
     if pins is None:
@@ -477,8 +486,8 @@ def run(run_id: str, page_keys: list[str], fillers: dict[str, Filler], split: di
     ids_path = root / "fillers.json"
     known = json.loads(ids_path.read_text(encoding="utf-8")) if ids_path.exists() else {}
     ids = {m: identity(m, fn) for m, fn in methods.items()}
-    reused = {r["method"] for r in rows if r["page_key"] in wanted and r["method"] in methods}
-    changed = sorted(m for m in reused if known.get(m) != ids[m])
+    held = {r["method"] for r in rows if r["method"] in methods}   # every row kept, not only these pages'
+    changed = sorted(m for m in held if known.get(m) != ids[m])
     if changed:
         raise StaleRun(f"run {run_id} holds rows of {changed} from another implementation (or none was "
                        "recorded); use a new run id")
@@ -624,7 +633,7 @@ def preflight(fillers: dict[str, Filler], split: dict[str, dict], holdout: str, 
     the registration."""
     key = min((k for k, r in split.items() if r["split"] not in (holdout, S.HOLDOUT)), default=None)
     if key is None:
-        return
+        raise PreflightFailed("no page outside the hold-out to check the fillers on; the hold-out was not touched")
     page = load_page(key, inputs, labels)
     for name, fn in fillers.items():
         r = judge_one(page, fn)
@@ -668,13 +677,15 @@ def score(registration_id: str, fillers: dict[str, Filler], *, inputs: InputStor
         keys = sorted(k for k, r in split.items() if r["split"] == reg["holdout"])
         inputs = inputs or InputStore()
         labels = labels or LabelStore()
-        REG.check_artifacts(reg, artifacts_sha(keys, inputs, labels))
+        snap = root / "snapshot"
+        held_in, held_lab = _snapshot(keys, inputs, labels, snap)
+        REG.check_artifacts(reg, artifacts_sha(keys, held_in, held_lab))   # what the pass reads, checked
         wanted, allowed = set(keys), {*reg["methods"], reg["incumbent"]}
         started = any(r["page_key"] in wanted and r["method"] in allowed for r in read_rows(root / "pages.csv"))
         if check_first and not started:
             preflight(fillers, split, reg["holdout"], inputs, labels)
         owner_path.write_text(json.dumps(owner, sort_keys=True) + "\n", encoding="utf-8")
-        rows = run(registration_id, keys, fillers, split, inputs=inputs, labels=labels, root=root,
+        rows = run(registration_id, keys, fillers, split, inputs=held_in, labels=held_lab, root=root,
                    incumbent=reg["incumbent"])
         result = {"registration_id": registration_id, "manifest_sha256": reg["manifest_sha256"],
                   "splits_sha256": reg["splits_sha256"], "holdout": reg["holdout"],
@@ -685,4 +696,22 @@ def score(registration_id: str, fillers: dict[str, Filler], *, inputs: InputStor
         tmp = result_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, result_path)
+        shutil.rmtree(snap, ignore_errors=True)
     return result
+
+
+def _snapshot(keys, inputs: InputStore, labels: LabelStore, root: Path) -> tuple[InputStore, LabelStore]:
+    """Copies of the hold-out's input and label files for the pass to read, so a store writer
+    cannot change a page between the digest check and its scoring. A file missing from the
+    store stays missing, and the digest records it so."""
+    shutil.rmtree(root, ignore_errors=True)
+    out = InputStore(root / "input"), LabelStore(root / "label")
+    for src, dst in zip((inputs, labels), out):
+        dst.root.mkdir(parents=True, exist_ok=True)
+        for key in keys:
+            for p in src.files(key):
+                try:
+                    shutil.copyfile(p, dst.root / p.name)
+                except FileNotFoundError:
+                    pass
+    return out

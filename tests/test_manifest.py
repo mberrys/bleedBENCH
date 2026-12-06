@@ -184,10 +184,12 @@ def _derivable(s: dict) -> list[str]:
     for t, total in totals.items():
         if tables[t]:
             equal([(t, k) for k in tables[t]], [], total)
-    if "usable" in tables["elig"]:
+    if "usable" in tables["elig"]:              # a partition suppressed whole states no sum at all
         u = [usable]
-        equal([("split", k) for k in splits], u)
-        equal([("cls", k) for k in tables["cls"]], u * 4)
+        if splits:
+            equal([("split", k) for k in splits], u)
+        if edges:
+            equal([("cls", k) for k in edges], u * 4)
         if not tables["elig"]["usable"].get("suppressed"):
             totals.update(split=tables["elig"]["usable"]["n"], cls=4 * tables["elig"]["usable"]["n"])
     A = np.array(eqs)[:, :len(unknown)] if eqs else np.zeros((0, len(unknown)))
@@ -285,6 +287,21 @@ def test_the_derivability_check_reads_positivity_and_whole_tables():
     assert sorted(_derivable(s)) == ["files.exclude", "files.unreviewed"]      # 7 - 5 over two keys
     s["files"]["total"] = 8
     assert _derivable(s) == []
+
+
+def test_a_partition_suppressed_whole_adds_no_equation():
+    rows = _corpus(15)                          # 2 usable, 10 no_real_bleed, 3 unverified_trim
+    for i, r in enumerate(rows):
+        p = r["pages"][0]
+        if i >= 2:
+            for k in ("edge_class", "art_past_trim"):
+                p.pop(k, None)
+            p.update(eligibility="no_real_bleed" if i < 12 else "unverified_trim",
+                     gt_source="pseudo" if i < 12 else "inferred_trim", split=None)
+    s = M.summary(rows)
+    validate_export(s)
+    assert s["splits"] == s["edges_usable"] == s["pages"]["by_eligibility"]["usable"] == {"suppressed": True}
+    assert _derivable(s) == []                  # usable + unverified = 5 is all that is released
 
 
 def test_the_exported_manifest_summary_hides_its_suppressed_counts():

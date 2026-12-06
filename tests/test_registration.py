@@ -152,6 +152,35 @@ def test_one_family_cannot_pass_on_its_own_mean():
     assert (v["pass"], v["reason"]) == (False, "few_families") and v["paired_mae"] == {"suppressed": True}
 
 
+def test_a_pass_with_no_page_to_preflight_stops_before_the_holdout(holdout, tmp_path):
+    reg = _freeze(tmp_path, holdout, methods=["real"])
+    del holdout["split"]["d0:0"]                                          # only hold-out pages left
+    with pytest.raises(judge.PreflightFailed, match="no page outside the hold-out"):
+        _score(holdout, reg, {"real": holdout["real_bleed"]})
+    assert not (tmp_path / "run" / "pages.csv").exists()
+
+
+def test_the_pass_reads_the_frozen_files_while_the_store_changes(holdout, tmp_path):
+    import numpy as np
+    from PIL import Image
+    reg = _freeze(tmp_path, holdout, methods=["real"])
+    held = [k for k, r in holdout["split"].items() if r["split"] == "test"]
+
+    def rewrites(page, trim, bleed_px):                # a store writer, after the digest was checked
+        for k in held:
+            p = holdout["lab"].files(k)[0]
+            with Image.open(p) as im:
+                blank = np.zeros_like(np.asarray(im))
+            Image.fromarray(blank).save(p)
+        return holdout["real_bleed"](page, trim, bleed_px)
+
+    res = _score(holdout, reg, {"real": rewrites})
+    assert (res["verdict"]["real"]["pass"], res["verdict"]["real"]["reason"]) == (True, "met")
+    assert not (tmp_path / "run" / "snapshot").exists()                   # the copies go with the pass
+    with pytest.raises(R.StaleState, match="Restore the frozen files"):  # and the changed store is refused
+        _score(holdout, reg, {"real": holdout["real_bleed"]}, root="run2")
+
+
 def test_a_broken_filler_stops_before_the_holdout(holdout, tmp_path):
     reg = _freeze(tmp_path, holdout, methods=["real"])
 

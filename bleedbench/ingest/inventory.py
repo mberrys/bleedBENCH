@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -63,15 +64,16 @@ def extract_zip(zpath: Path, out_root: Path, depth: int = 0, overwrite: bool = F
             target = dest.joinpath(*rel.parts)
             if overwrite or not target.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
-                part = target.with_name(target.name + ".part")     # a stopped extraction keeps the old member
+                # a new file of its own, so it can be no other member; a stopped extraction keeps the old one
+                fd, part = tempfile.mkstemp(dir=target.parent, prefix="." + target.name + ".", suffix=".part")
                 try:
-                    with zf.open(info) as src, open(part, "wb") as dst:
+                    with zf.open(info) as src, os.fdopen(fd, "wb") as dst:
                         for chunk in iter(lambda: src.read(1 << 20), b""):
                             dst.write(chunk)
+                    os.replace(part, target)
                 except BaseException:
-                    part.unlink(missing_ok=True)
+                    Path(part).unlink(missing_ok=True)
                     raise
-                os.replace(part, target)
             origin = f"zip:{zsha[:12]}"
             if target.suffix.lower() == ".zip":
                 found.append((target, origin))
