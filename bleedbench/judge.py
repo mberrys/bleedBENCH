@@ -16,6 +16,7 @@ pass on the hold-out.
 from __future__ import annotations
 
 import csv
+import functools
 import hashlib
 import inspect
 import json
@@ -189,16 +190,57 @@ def _source_sha(fn) -> str:
     return _file_sha(Path(src)).hex()[:16] if src and Path(src).is_file() else "nosource"
 
 
+def _stable(v, depth: int = 0) -> str:
+    """A process-independent text for a configuration value: arrays by content, containers by
+    their items, functions and classes by name, other objects by type and attributes."""
+    if depth > 6:
+        return type(v).__qualname__
+    if isinstance(v, np.ndarray):
+        return f"ndarray{v.shape}{v.dtype}:" + hashlib.sha256(np.ascontiguousarray(v).tobytes()).hexdigest()
+    if v is None or isinstance(v, (str, bytes, int, float, bool, Path)):
+        return repr(v)
+    if isinstance(v, dict):
+        items = sorted(v.items(), key=lambda kv: repr(kv[0]))
+        return "{" + ",".join(f"{_stable(k, depth + 1)}:{_stable(x, depth + 1)}" for k, x in items) + "}"
+    if isinstance(v, (set, frozenset)):
+        return "{" + ",".join(sorted(_stable(x, depth + 1) for x in v)) + "}"
+    if isinstance(v, (list, tuple)):
+        return "[" + ",".join(_stable(x, depth + 1) for x in v) + "]"
+    if inspect.isroutine(v) or inspect.isclass(v):
+        return f"{getattr(v, '__module__', '?')}.{getattr(v, '__qualname__', type(v).__qualname__)}"
+    if hasattr(v, "__dict__"):
+        return type(v).__qualname__ + _stable(vars(v), depth + 1)
+    return repr(v)
+
+
+def _config(fn) -> str:
+    """A Python filler's configuration: its `version` attribute when it declares one; otherwise
+    the arguments of a partial and the attributes of a callable object. A plain function or a
+    closure has none that can be read safely, so give it a `version` when it carries settings."""
+    v = getattr(fn, "version", None)
+    if v is not None:
+        return "version:" + str(v)
+    parts = []
+    while isinstance(fn, functools.partial):
+        parts.append(_stable([fn.args, fn.keywords]))
+        fn = fn.func
+    if not inspect.isroutine(fn):
+        parts.append(_stable(fn))
+    return "config:" + hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16] if parts else ""
+
+
 def identity(name: str, fn: Filler) -> str:
     """What a run records for each method, so it never resumes rows from another implementation:
     an external filler by its command, the files it names and its pins; a Python filler by its
-    name and the source file that defines it, and its `pins` attribute if it has one. Code it
-    imports from elsewhere is only seen when pinned."""
+    name, the source file that defines it, its configuration (`version`, or a partial's
+    arguments and an object's attributes) and its `pins` attribute if it has one. Code it imports
+    from elsewhere is only seen when pinned."""
     if isinstance(fn, SubprocessFiller):
         return fn.identity()
     kind = f"classical:{name}" if PAGE_FILLERS.get(name) is fn else \
         f"python:{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', type(fn).__qualname__)}"
-    return f"{kind}:{_source_sha(fn)}" + _pins_sha(getattr(fn, "pins", ()))
+    cfg = _config(fn)
+    return f"{kind}:{_source_sha(fn)}" + (f":{cfg}" if cfg else "") + _pins_sha(getattr(fn, "pins", ()))
 
 
 class StaleRun(RuntimeError):

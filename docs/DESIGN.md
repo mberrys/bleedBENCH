@@ -244,8 +244,11 @@ to resume with another implementation, or once the split moved under it, so
 a stale run ID fails rather than reporting old rows. An external filler is
 recorded by its command, the content of the files the command names, and
 every file or folder pinned with `--pin NAME=PATH`. A Python filler is
-recorded by its name, the source file that defines it, and its `pins`
-attribute. Nothing can see code or weights a command loads on its own, so a
+recorded by its name, the source file that defines it, its configuration
+and its `pins` attribute. The configuration is its `version` attribute when
+it declares one. Otherwise it is a partial's arguments and a callable
+object's attributes (arrays by content). A closure's captured settings
+cannot be read, so a closure that carries any needs a `version`. Nothing can see code or weights a command loads on its own, so a
 filler that loads any must pin them; an unpinned change resumes as if
 nothing changed.
 

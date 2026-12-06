@@ -275,6 +275,31 @@ def test_pinned_weights_and_python_source_are_part_of_the_identity(tmp_path):
         judge.filler("stretch", pins=[weights])
 
 
+class _Scaled:
+    """A configurable Python filler: two instances differ only in their settings."""
+
+    def __init__(self, gain, table):
+        self.gain, self.table = gain, table
+
+    def __call__(self, page, trim, bleed_px):
+        return PAGE_FILLERS[INCUMBENT](page, trim, bleed_px)
+
+
+def test_a_python_fillers_configuration_is_part_of_its_identity():
+    import functools
+    a = judge.identity("f", _Scaled(1.0, np.zeros(4)))
+    assert a == judge.identity("f", _Scaled(1.0, np.zeros(4)))                     # same settings, same filler
+    assert a != judge.identity("f", _Scaled(2.0, np.zeros(4)))
+    assert a != judge.identity("f", _Scaled(1.0, np.ones(4)))                      # arrays by content
+    fill = PAGE_FILLERS[INCUMBENT]
+    p1 = judge.identity("p", functools.partial(lambda page, trim, bleed_px, k: fill(page, trim, bleed_px), k=1))
+    p2 = judge.identity("p", functools.partial(lambda page, trim, bleed_px, k: fill(page, trim, bleed_px), k=2))
+    assert p1 != p2
+    versioned = _Scaled(1.0, np.zeros(4))
+    versioned.version = "medic-2.3"                                                 # an explicit version wins
+    assert judge.identity("f", versioned).endswith(":version:medic-2.3")
+
+
 def test_subprocess_filler_that_writes_nothing_breaks_the_contract(tmp_path):
     ins, lab, _ = put_page(tmp_path, "p:7")
     script = tmp_path / "nothing.py"
