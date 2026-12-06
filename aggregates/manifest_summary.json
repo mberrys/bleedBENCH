@@ -28,7 +28,7 @@
     "suppressed": true
    }
   },
-  "n_families": 106,
+  "n_families": 105,
   "total": 493
  },
  "manifest_sha256": "263b38085ed3b56d53d3ac5fbeb2032c361ca085a361a5f65b20a698bd07fcaf",
@@ -66,7 +66,7 @@
     "n_families": 34
    }
   },
-  "n_families": 106,
+  "n_families": 105,
   "total": 766
  },
  "protocol": "bleedbench-v3",

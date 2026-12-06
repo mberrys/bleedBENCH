@@ -29,6 +29,12 @@ def test_score_rejects_a_filler_name_that_cannot_be_exported():
         cli.main(["score", "--dev", "x", "--filler", "bad name=python f.py"])
 
 
+def test_score_rejects_a_filler_name_given_twice():
+    import pytest
+    with pytest.raises(ValueError, match="more than once"):
+        cli.main(["score", "--dev", "x", "--filler", "cand=python a.py", "--filler", "cand=python b.py"])
+
+
 def test_score_dev_writes_an_exportable_summary(tmp_path, monkeypatch, capsys):
     from bleedbench import judge, store
     from test_judge import put_page
@@ -47,3 +53,26 @@ def test_score_dev_writes_an_exportable_summary(tmp_path, monkeypatch, capsys):
     rows = judge.read_rows(tmp_path / "runs" / "dev1" / "pages.csv")
     assert {r["page_key"] for r in rows} == {"d0:0", "d1:0", "d2:0"} and len(rows) == 6
     assert (tmp_path / "runs" / "dev1" / "summary.json").exists()
+    seen = []
+    monkeypatch.setattr(judge, "summarise", lambda rows, *a, **k: seen.append(rows) or {"methods": {}})
+    monkeypatch.setattr(judge, "write_export", lambda *a: None)
+    judge.dev("dev1", {}, limit=1)                       # the same run, one page, the incumbent only
+    assert [(r["page_key"], r["method"]) for r in seen[0]] == [("d0:0", "edge_repeat")]
+
+
+def test_a_dev_run_refuses_rows_from_another_split(tmp_path, monkeypatch):
+    import pytest
+    from bleedbench import judge, store
+    from bleedbench.baselines.classical import PAGE_FILLERS
+    from test_judge import put_page
+    split = {}
+    for i in range(2):
+        put_page(tmp_path, f"d{i}:0", seed=i)
+        split[f"d{i}:0"] = {"family": f"fam_{i}", "split": "dev", "gt_source": "real_bleedbox"}
+    private = lambda *p: (tmp_path.joinpath(*p).mkdir(parents=True, exist_ok=True), tmp_path.joinpath(*p))[1]
+    monkeypatch.setattr(store, "private_dir", private)
+    root = tmp_path / "runs" / "dev1"
+    judge.run("dev1", sorted(split), {"stretch": PAGE_FILLERS["stretch"]}, split, root=root)
+    split["d1:0"] = {**split["d1:0"], "family": "fam_9"}         # a re-cluster moved the page
+    with pytest.raises(judge.StaleRun, match="new run id"):
+        judge.run("dev1", sorted(split), {"stretch": PAGE_FILLERS["stretch"]}, split, root=root)

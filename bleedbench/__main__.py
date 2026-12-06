@@ -82,7 +82,12 @@ def _register(args) -> None:
 
 def _score(args) -> int:
     from . import judge
-    fillers = dict(judge.filler(s) for s in args.filler)
+    pairs = [judge.filler(s) for s in args.filler]
+    names = [n for n, _ in pairs]
+    twice = sorted({n for n in names if names.count(n) > 1})
+    if twice:
+        raise ValueError(f"filler names given more than once: {twice}")
+    fillers = dict(pairs)
     if args.registration:
         res = judge.score(args.registration, fillers)
         for m, v in res["verdict"].items():

@@ -86,12 +86,25 @@ def test_build_writes_jsonl_and_an_exportable_summary(state):
     on_disk = [json.loads(l) for l in (M.private_dir() / M.PATH).read_text(encoding="utf-8").splitlines()]
     assert M.sha(on_disk) == s["manifest_sha256"] == M.sha(M.rows())
     assert (M.AGGREGATES / M.SUMMARY).exists()
-    assert s["files"]["total"] == 6 and s["files"]["by_review"]["include"] == {"suppressed": True}   # 4 families
-    assert s["pages"]["by_eligibility"]["excluded_by_review"] == {"suppressed": True}   # 2 families
-    assert s["pages"]["by_gt_source"]["pseudo"] == {"suppressed": True}                # 4 families
-    assert s["edges_usable"]["FULL"] == {"suppressed": True}          # 2 families behind it
-    assert s["splits"] == {"dev": {"suppressed": True}, "test": {"suppressed": True}}
+    assert s["files"]["total"] == 6 and s["files"]["n_families"] == s["pages"]["n_families"] == 6
+    # every key is under five families, so each partition is suppressed whole, its keys with it
+    for table in (s["files"]["by_review"], s["pages"]["by_eligibility"], s["pages"]["by_gt_source"],
+                  s["edges_usable"], s["splits"]):
+        assert table == {"suppressed": True}
     assert M.check()["ok"]
+
+
+def test_an_unreadable_file_keeps_its_row_and_counts_toward_no_family(state):
+    inv, _ = state
+    inv.append({"sha256": _sha("G"), "relpath": "jobs/G.pdf", "ext": ".pdf", "bytes": 3, "dup_of": None})
+    M.probe.load().append({"page_key": f"{'G' * 16}:0", "sha256": _sha("G"), "kind": "error",
+                           "relpath": "jobs/G.pdf", "error": "PdfReadError"})
+    rows = M.rows()
+    g = next(r for r in rows if r["sha256"] == _sha("G"))
+    assert g["pages"] == [] and g["n_pages"] == 0 and g["probe_error"] == ["PdfReadError"]
+    assert g["family_id"] is None and "probe_error" not in rows[0]
+    s = M.summary(rows)
+    assert s["files"]["total"] == 7 and s["files"]["n_families"] == 6
 
 
 def test_check_reports_a_stale_or_missing_manifest(state):
@@ -115,8 +128,9 @@ def test_summary_suppresses_a_corpus_under_k_families(state):
 def test_summary_cells_carry_k_families_or_are_suppressed(state):
     s = M.summary(M.rows())
     validate_export(s)
-    for cell in s["pages"]["by_eligibility"].values():
-        assert cell == {"suppressed": True} or cell["n_families"] >= 5
+    table = s["pages"]["by_eligibility"]
+    assert table == {"suppressed": True} or all(
+        c == {"suppressed": True} or c["n_families"] >= 5 for c in table.values())
     with pytest.raises(ExportViolation):
         validate_export({"pages": {"usable": 3, "by_x": {"y": {"n_families": 1}}}})
 
@@ -125,13 +139,22 @@ def _derivable(s: dict) -> list[str]:
     """Suppressed counts that sums and differences of the released numbers pin down exactly.
 
     The public relations: each table adds up to its total, the edge classes to four edges per
-    usable page, and the split sizes to the usable page count. A table derived from another
-    (art past the trim is FULL + AMBIGUOUS) must not be exported at all."""
+    usable page, and the split sizes to the usable page count. Every key present holds at least
+    one item, so hidden keys whose known sum equals their number hold one each. A table derived
+    from another (art past the trim is FULL + AMBIGUOUS) must not be exported at all. A table
+    suppressed whole, keys included, publishes nothing."""
     import numpy as np
-    files, pages, edges, splits = s["files"], s["pages"], s["edges_usable"], s.get("splits", {})
+    whole = lambda t: t is None or t.get("suppressed") is True
+    files, pages = s["files"], s["pages"]
+    if whole(files):
+        return []
+    pages = {} if whole(pages) else pages
+    tables = {"files": files["by_review"], "gt": pages.get("by_gt_source"), "elig": pages.get("by_eligibility"),
+              "cls": s["edges_usable"], "split": s.get("splits")}
+    tables = {t: ({} if whole(c) else c) for t, c in tables.items()}
+    files_total, pages_total = files["total"], pages.get("total")
+    edges, splits = tables["cls"], tables["split"]
     assert set(edges) <= {"FULL", "AMBIGUOUS", "NO_INK", "STOP"}, "a derived edge table is exported"
-    tables = {"files": files["by_review"], "gt": pages["by_gt_source"], "elig": pages["by_eligibility"],
-              "cls": edges, "split": splits}
     unknown = [(t, k) for t, cells in tables.items() for k, c in cells.items() if c.get("suppressed")]
     col = {u: i for i, u in enumerate(unknown)}
     n_x = len(unknown) + 1                       # + the usable page count, when it is hidden
@@ -157,12 +180,16 @@ def _derivable(s: dict) -> list[str]:
             row, c = row - r, c + v
         eqs.append(row)
 
-    for t, total in (("files", files["total"]), ("gt", pages["total"]), ("elig", pages["total"])):
-        equal([(t, k) for k in tables[t]], [], total)
+    totals = {"files": files_total, "gt": pages_total, "elig": pages_total}
+    for t, total in totals.items():
+        if tables[t]:
+            equal([(t, k) for k in tables[t]], [], total)
     if "usable" in tables["elig"]:
         u = [usable]
         equal([("split", k) for k in splits], u)
         equal([("cls", k) for k in tables["cls"]], u * 4)
+        if not tables["elig"]["usable"].get("suppressed"):
+            totals.update(split=tables["elig"]["usable"]["n"], cls=4 * tables["elig"]["usable"]["n"])
     A = np.array(eqs)[:, :len(unknown)] if eqs else np.zeros((0, len(unknown)))
     rank = np.linalg.matrix_rank(A) if len(A) else 0
     out = []
@@ -171,6 +198,13 @@ def _derivable(s: dict) -> list[str]:
         e[0, i] = 1
         if np.linalg.matrix_rank(np.vstack([A, e])) == rank:
             out.append(f"{t}.{k}")
+    for t, total in totals.items():               # positivity: hidden keys that can only hold one each
+        hidden = [k for k, c in tables[t].items() if c.get("suppressed")]
+        if not hidden:
+            continue
+        rest = total - sum(c["n"] for c in tables[t].values() if not c.get("suppressed"))
+        if rest == len(hidden):
+            out += [f"{t}.{k}" for k in hidden if f"{t}.{k}" not in out]
     return out
 
 
@@ -208,12 +242,49 @@ def test_no_suppressed_count_can_be_read_back_from_the_totals():
 
 
 def test_hidden_cells_cover_k_families_or_the_whole_table_is_hidden():
-    assert M._cells([("a", f"f{i}") for i in range(6)] + [("b", "f0")]) == {
-        "a": {"suppressed": True}, "b": {"suppressed": True}}                 # b alone would be total - a
+    # b alone would be total - a, and hiding a too hides every key: the partition goes, keys and all
+    assert M._cells([("a", f"f{i}") for i in range(6)] + [("b", "f0")]) == {"suppressed": True}
     many = [("a", f"f{i}") for i in range(9)] + [("b", "g0"), ("c", "h0"), ("c", "h1"), ("c", "h2"), ("c", "h3"),
                                                  ("c", "h4"), ("c", "h5")]
     out = M._cells(many)
     assert out["a"] == {"n": 9, "n_families": 9} and out["b"] == out["c"] == {"suppressed": True}
+
+
+def test_hidden_keys_of_one_item_each_take_the_partition_with_them():
+    assert M._cells([(f"c{i}", f"f{i}") for i in range(6)]) == {"suppressed": True}     # 6 keys, total 6
+    ones = [("a", f"f{i}") for i in range(9)] + [(f"c{i}", f"g{i}") for i in range(5)]
+    assert M._cells(ones) == {"suppressed": True}               # the hidden sum 5 over 5 keys gives 1 each
+    out = M._cells(ones + [("c0", "g9")])                       # 6 over 5 keys: none is pinned down
+    assert out["a"] == {"n": 9, "n_families": 9} and out["c0"] == out["c4"] == {"suppressed": True}
+
+
+def test_a_file_without_a_family_supports_no_cell():
+    assert M._cells([("a", f"f{i}") for i in range(4)] + [("a", None)]) == {"suppressed": True}
+    rows = _corpus()
+    rows.append({"manifest_version": M.VERSION, "sha256": "f" * 64, "family_id": None, "review": "exclude",
+                 "pages": []})
+    s = M.summary(rows)
+    assert s["files"]["total"] == 14 and s["files"]["n_families"] == s["pages"]["n_families"] == 13
+
+
+def test_the_pages_block_needs_k_families_with_pages():
+    rows = _corpus()
+    for r in rows[4:]:
+        r["pages"] = []                                         # 13 families, four of them with pages
+    s = M.summary(rows)
+    validate_export(s)
+    assert s["files"]["n_families"] == 13 and s["pages"] == s["edges_usable"] == {"suppressed": True}
+    assert _derivable(s) == []
+
+
+def test_the_derivability_check_reads_positivity_and_whole_tables():
+    c = lambda n: {"n": n, "n_families": 5}
+    hidden = {"suppressed": True}
+    s = {"files": {"total": 7, "by_review": {"include": c(5), "exclude": hidden, "unreviewed": hidden}},
+         "pages": hidden, "edges_usable": hidden}
+    assert sorted(_derivable(s)) == ["files.exclude", "files.unreviewed"]      # 7 - 5 over two keys
+    s["files"]["total"] = 8
+    assert _derivable(s) == []
 
 
 def test_the_exported_manifest_summary_hides_its_suppressed_counts():

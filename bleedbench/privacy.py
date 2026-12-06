@@ -100,6 +100,8 @@ def check_key(k: str) -> str:
     """A key the export validator accepts (method names become keys in exported summaries)."""
     if _FORBIDDEN_KEY.search(k) and k not in _KEY_ALLOW:
         raise ExportViolation(f"{k!r}: forbidden key")
+    if k in _RESERVED_KEYS:
+        raise ExportViolation(f"{k!r}: reserved key")
     _check_string(k, "<key>")
     return k
 
@@ -111,6 +113,8 @@ def _check_string(s: str, where: str) -> None:
 
 # Keys that look sensitive by regex but are fixed vocabulary in our schema.
 _KEY_ALLOW = {"filetype", "profile_name"}
+# Keys the validator reads as markers. A method under one of these names would break its summary.
+_RESERVED_KEYS = {"suppressed", "n_families", "method"}
 # Leaf objects that describe method, not a population, so k-anonymity does not apply to them.
 # Matched on the last path segment.
 _META_KEYS = {"method"}

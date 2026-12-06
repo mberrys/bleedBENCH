@@ -5,7 +5,8 @@ the review decisions and the splits into one description of the corpus state. A 
 file hash, the hashed family id, the page count, the review decision, and per page the trim size
 in inches, the bleed inset in inches per edge, the scored ring width in pixels, the ground-truth
 source, the edge class and the invalid reasons per edge (the judge reads both), whether the art
-runs past the trim, and why the page can or cannot enter the judge.
+runs past the trim, and why the page can or cannot enter the judge. A file the probe could not
+read keeps its row, with `probe_error` and no pages.
 
 `manifest_sha256` is the SHA-256 of the canonical JSON of all rows. Registrations and results
 name it, so a result always points at one corpus state. `summary()` is the exportable counts
@@ -70,9 +71,12 @@ def rows() -> list[dict]:
     for rec in inv:
         if rec.get("dup_of") or rec["ext"] not in inventory.PRINT_EXT:
             continue
-        pages = []
+        pages, errors = [], set()
         for pk, p in probes.items():
             if p["sha256"] != rec["sha256"]:
+                continue
+            if p.get("kind") == "error":            # unreadable: the file is kept, with no pages
+                errors.add(p.get("error") or "error")
                 continue
             lab = labels.get(pk)
             row = {"page_key": pk, "page_index": p["page_index"], "kind": p["kind"],
@@ -93,13 +97,16 @@ def rows() -> list[dict]:
                 row.update({"gt_source": p.get("gt_candidate"), "eligibility": "unlabelled", "split": None})
             pages.append(row)
         pages.sort(key=lambda r: r["page_index"])
-        out.append({
+        row = {
             "manifest_version": VERSION,
             "sha256": rec["sha256"], "relpath": rec["relpath"], "ext": rec["ext"], "bytes": rec["bytes"],
             "family_id": fam.get(rec["sha256"]),
             "review": dec.get(rec["sha256"], "unreviewed"),
             "n_pages": len(pages), "pages": pages,
-        })
+        }
+        if errors:
+            row["probe_error"] = sorted(errors)
+        out.append(row)
     out.sort(key=lambda r: r["sha256"])
     return out
 
@@ -164,10 +171,12 @@ def summary(rows: list[dict]) -> dict:
     usable page, the split sizes), so a lone suppressed cell could be read back by subtraction.
     `_cells` therefore hides further cells until the hidden ones together cover K families. No
     table is a function of another: art past the trim is FULL plus AMBIGUOUS, so counting it
-    would give a hidden class back, and it is left to the per-page rows.
+    would give a hidden class back, and it is left to the per-page rows. A file with no family
+    (excluded before probing) counts toward no family; the pages block names the families that
+    have pages, and is suppressed under K of them.
     """
-    fams = lambda pred: len({r["family_id"] for r in rows if pred(r)})
-    n_all = fams(lambda r: True)
+    known = lambda rs: {r["family_id"] for r in rs if r["family_id"] is not None}
+    n_all = len(known(rows))
     version = rows[0]["manifest_version"] if rows else VERSION
     out = {"protocol": "bleedbench-v3", "manifest_version": version, "manifest_sha256": sha(rows)}
     if n_all < K_ANON_FAMILIES:
@@ -176,10 +185,14 @@ def summary(rows: list[dict]) -> dict:
     out["files"] = {"total": len(rows), "n_families": n_all,
                     "by_review": _cells((r["review"], r["family_id"]) for r in rows)}
     pages = [(r, p) for r in rows for p in r["pages"]]
+    n_paged = len(known(r for r, _ in pages))
+    if n_paged < K_ANON_FAMILIES:
+        out["pages"] = out["edges_usable"] = {"suppressed": True}
+        return out
     usable = [(r, p) for r, p in pages if p.get("eligibility") == S.USABLE]
     # The split sizes add up to the usable count, and usable pages are (nearly all) real-bleed
     # pages, so neither count can serve to hide another cell.
-    out["pages"] = {"total": len(pages), "n_families": n_all,
+    out["pages"] = {"total": len(pages), "n_families": n_paged,
                     "by_gt_source": _cells(((p.get("gt_source"), r["family_id"]) for r, p in pages),
                                            pinned={"real_bleedbox"}),
                     "by_eligibility": _cells(((p.get("eligibility"), r["family_id"]) for r, p in pages),
@@ -190,17 +203,20 @@ def summary(rows: list[dict]) -> dict:
 
 
 def _cells(pairs, pinned=frozenset()) -> dict:
-    """One partition: {key: {n, n_families}} per key, or a suppressed marker.
+    """One partition: {key: {n, n_families}} per key, or one suppressed marker for all of it.
 
     A key under K families is suppressed, and so are the next smallest keys (never one in
     `pinned`, whose count is public elsewhere) until the suppressed keys together cover K
-    families, so their sum, which the partition total gives away, is itself k-anonymous. When
-    no choice gets there, the whole partition is suppressed.
+    families, so their sum, which the partition total gives away, is itself k-anonymous. A
+    family of None is no family. The whole partition, keys included, is suppressed when no
+    choice gets there, when every key is hidden, or when the hidden keys hold one item each:
+    every key present holds at least one, so their sum would give each count back.
     """
     items, fams = collections.Counter(), collections.defaultdict(set)
     for key, fam in pairs:
         items[key] += 1
-        fams[key].add(fam)
+        if fam is not None:
+            fams[key].add(fam)
     hidden = {k for k in items if len(fams[k]) < K_ANON_FAMILIES}
     if hidden:
         union = set().union(*(fams[k] for k in hidden))
@@ -209,7 +225,8 @@ def _cells(pairs, pinned=frozenset()) -> dict:
                 break
             hidden.add(k)
             union |= fams[k]
-        if len(union) < K_ANON_FAMILIES:
-            hidden = set(items)
+        if (len(union) < K_ANON_FAMILIES or hidden == set(items)
+                or sum(items[k] for k in hidden) <= len(hidden)):
+            return {"suppressed": True}
     return {str(k): ({"suppressed": True} if k in hidden else {"n": items[k], "n_families": len(fams[k])})
             for k in sorted(items, key=str)}

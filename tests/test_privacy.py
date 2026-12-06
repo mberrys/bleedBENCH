@@ -60,3 +60,11 @@ def test_a_cell_that_holds_an_interval_still_needs_its_families():
         validate_export({"x": {"mean": 1.0, "ci95": [0.5, 1.5], "n_families": 3}})
     validate_export({"x": {"mean": 1.0, "ci95": [0.5, 1.5], "n_families": 5}})
     validate_export({"method": {"draws": 2000, "levels": [0.025, 0.975]}})          # describes the method
+
+
+def test_marker_keys_cannot_name_a_method():
+    from bleedbench.privacy import ExportViolation, check_key
+    for k in ("suppressed", "n_families", "method"):
+        with pytest.raises(ExportViolation, match="reserved"):
+            check_key(k)
+    assert check_key("medic_router") == "medic_router"

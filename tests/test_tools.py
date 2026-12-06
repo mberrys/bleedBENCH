@@ -30,7 +30,9 @@ def test_binary_types_include_the_extended_set():
         assert ext in m.BAD_EXT, ext
 
 
-def test_text_extensions_cover_more_than_six():
+def test_tokens_are_found_in_any_text_format():
     m = _load()
-    for ext in [".yaml", ".yml", ".ini", ".ipynb", ".sql"]:
-        assert ext in m.TEXT_EXT, ext
+    m.tokens = lambda: ["acme"]
+    m._content = lambda rel, from_index: b'{"client": "ACME Corp"}\n'
+    for rel in ["data/rows.jsonl", "notes.yaml", "x.tsv", "Makefile"]:
+        assert m.check([rel]) == [f"{rel}: contains 1 private token(s)"], rel

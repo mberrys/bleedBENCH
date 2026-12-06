@@ -12,7 +12,7 @@ Read [`docs/DESIGN.md`](docs/DESIGN.md) for the v3 shape. The v2.1 specification
 
 ```bash
 python -m venv .venv
-.venv/Scripts/python -m pip install -e .[dev]      # Windows; use .venv/bin/python elsewhere
+.venv/Scripts/python -m pip install -e ".[dev]"    # Windows; use .venv/bin/python elsewhere
 .venv/Scripts/python -m pytest                     # public tests, no corpus needed
 ```
 
@@ -24,11 +24,11 @@ def fill(page: np.ndarray, trim: TrimBox, bleed_px: int) -> np.ndarray
 
 `page` is `(H, W, 3)` uint8 RGB holding the trim content only. `trim` is a half-open `(x0, y0, x1, y1)` rectangle inside it. The result is `(th + 2b, tw + 2b, 3)`, and the trim at offset `(b, b)` must be bit-identical to the input. This is medic's `fill(image, trim, bleed_px)`, so medic's fills plug in without a wrapper.
 
-An external filler is a command. bleedBENCH writes `page.png` and `args.json` (`{"trim": [x0, y0, x1, y1], "bleed_px": b}`) to a temporary directory and runs `command <dir>`. The command writes `out.png` there.
+An external filler is a command. bleedBENCH writes `page.png` and `args.json` (`{"trim": [x0, y0, x1, y1], "bleed_px": b}`) to a temporary directory and runs `command <dir>`. The command writes `out.png` there. The command runs with your own filesystem permissions, so it could read the labels in `_private/` directly. It is not a sandbox, and an untrusted filler needs a boundary of its own (another user account, a container).
 
 ## Using it
 
-Set `BLEEDBENCH_CORPUS` to the corpus folder. Private outputs go to `_private/` (or `BLEEDBENCH_PRIVATE`), which is gitignored.
+Set `BLEEDBENCH_CORPUS` to the corpus folder. Private outputs go to `_private/`, which is gitignored. `BLEEDBENCH_PRIVATE` moves them elsewhere. Only `_private/` is ignored, so put that folder outside the repository or add it to `.gitignore`.
 
 ```bash
 python -m bleedbench init-salt
@@ -42,13 +42,13 @@ python -m bleedbench score --registration reg_<id> --filler "medic=python medic_
 python -m pytest -m private                          # leakage checks and a live judge smoke test
 ```
 
-A dev run scores any fillers on the dev split as often as you like. A run ID resumes: repeating `--dev dev1` scores only the (page, filler) pairs it has not scored yet, so give each new filler revision a new run ID and reuse one only to finish the same run. The hold-out (`test`) is scored once per registration. `register` freezes the corpus state, the methods, the pass rule and the power calculation. `score --registration` refuses a tampered registration, a corpus that moved since, and a second pass. The pass rule is one-sided at 95 percent. The upper bound of the family-bootstrap paired MAE difference against `edge_repeat` must be below zero, and no hold-out page may fail the trim or the contract.
+A dev run scores any fillers on the dev split as often as you like. A run ID resumes: repeating `--dev dev1` scores only the (page, filler) pairs it has not scored yet, so give each new filler revision a new run ID and reuse one only to finish the same run. A run records each filler (an external one by its command and the files the command names) and refuses to resume with a different one, or after the split moved under it. The hold-out is always `test`, which dev runs never read, and it is scored once per registration. `register` freezes the corpus state, a digest of the hold-out's input and label files, the methods, the pass rule and the power calculation. `score --registration` refuses a tampered registration, a corpus or label file that moved since, a second process while one is running, and a second pass. The pass rule is one-sided at 95 percent. The upper bound of the family-bootstrap paired MAE difference against `edge_repeat` must be below zero over at least five families (`min_families`, a protocol choice frozen with the rule), and no hold-out page may fail the trim or the contract.
 
 ## Layout
 
 ```text
 bleedbench/judge.py          filler contract, SubprocessFiller, per-strip scoring, runs, summaries, the registered pass
-bleedbench/registration.py   frozen pre-registration, one per (corpus state, hold-out)
+bleedbench/registration.py   frozen pre-registration, one per corpus state; the hold-out is `test`
 bleedbench/power.py          families needed for an effect; MDE; zero-event bounds
 bleedbench/manifest.py       one versioned row per corpus file; manifest_sha256
 bleedbench/ingest/           intake, inventory, exclusions, probe, review queue
@@ -62,7 +62,7 @@ tools/check_no_private.py    pre-commit guard against corpus-derived files
 
 ## Privacy
 
-`_corpus/`, `_private/`, `runs/`, images, PDFs, archives and weights are gitignored. `tools/check_no_private.py` blocks staged files from private paths, binary types, files over 2 MB, and any token in the private token file. Every exported aggregate passes `privacy.validate_export`. A cell is an object whose values are scalars or lists of scalars (an interval's bounds) and include a number. Every cell carries `n_families >= 5` or is exactly `{"suppressed": true}`, so `{"p": 0.5, "ci95": [0.1, 0.9]}` is refused. The one exemption is an object under a `method` key, which describes the method rather than a population. The archived v2.1 aggregates predate this check. Where a table's total is public, more cells are suppressed until the suppressed ones together cover five families, so no count can be read back by subtraction. Strings pass an allowlist with no whitespace or paths. Family and file ids are HMAC-SHA256 with a salt that is never exported.
+`_corpus/`, `_private/`, `runs/`, images, PDFs, archives and weights are gitignored. `tools/check_no_private.py` blocks staged files from private paths, binary types, files over 2 MB, and any token in the private token file, searched in every file that is not a blocked binary type. It only checks when it runs. Nothing installs it, so run `python tools/check_no_private.py` on the staged files before each commit. To make that automatic, put `exec python tools/check_no_private.py` in `.git/hooks/pre-commit`. Every exported aggregate passes `privacy.validate_export`. A cell is an object whose values are scalars or lists of scalars (an interval's bounds) and include a number. Every cell carries `n_families >= 5` or is exactly `{"suppressed": true}`, so `{"p": 0.5, "ci95": [0.1, 0.9]}` is refused. The one exemption is an object under a `method` key, which describes the method rather than a population. The archived v2.1 aggregates predate this check. Where a table's total is public, more cells are suppressed until the suppressed ones together cover five families, so no count can be read back by subtraction. A table is suppressed whole, its keys with it, when every cell would be hidden or when the hidden cells could only hold one page each. A file with no family counts toward no family. Strings pass an allowlist with no whitespace or paths. Family and file ids are HMAC-SHA256 with a salt that is never exported.
 
 ## Licence
 

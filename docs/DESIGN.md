@@ -158,11 +158,12 @@ A scoring pass on the hold-out needs a frozen registration first.
   "registration_id": "reg_<sha12>",
   "manifest_sha256": "<corpus state>",
   "splits_sha256": "<split state>",
+  "artifacts_sha256": "<every input and label file the judge reads for the hold-out>",
   "holdout": "test",
   "methods": ["medic_router"],
   "incumbent": "edge_repeat",
   "pass_rule": {"kind": "paired_ci", "metric": "mae", "direction": "lower", "level": 0.95,
-                "require_no_hard_fail": true},
+                "require_no_hard_fail": true, "min_families": 5},
   "power": {"metric": "mae", "effect": 1.0, "sd_family_delta": 0.8, "alpha": 0.05, "power": 0.8,
             "families_needed": 6, "families_available": 13, "mde_available": 0.58},
   "seed": 0,
@@ -178,13 +179,26 @@ two-sided 95 percent interval would test at 0.025. With
 `require_no_hard_fail`, a hold-out page that failed the trim or the contract
 also fails the rule, so a filler cannot drop hard pages out of the paired
 difference by crashing on them. The percentile bootstrap is liberal with
-few families, which the `few_cluster` flag on every cell reports.
+few families, which the `few_cluster` flag on every cell reports. A paired
+difference over fewer than `min_families` families fails the rule
+(`few_families`) whatever its bound: with one family every resample draws
+it, and the bound is that family's mean. The default of 5 matches the
+export threshold. It is a protocol choice, frozen with the rule, and a
+registration may raise it.
 
-`registration.freeze()` refuses a second registration for the same
-`(manifest_sha256, holdout)`. `judge.score()` checks the frozen hash, checks
-that the manifest and splits on disk still match, and refuses if a result
-already exists for that registration. Resuming a crashed run continues the
-same pass. A new pass needs a new corpus state or a new hold-out name.
+The hold-out is always `test`. Dev runs read every other split, so no dev
+run can touch a registered hold-out, and the preflight page is a dev page.
+`registration.freeze()` refuses a second registration for the same corpus
+state; its duplicate check and its write hold one lock, and the file appears
+complete or not at all. `judge.score()` checks the frozen hash, checks that
+the manifest and splits on disk still match after it reads the split, checks
+the hold-out's input and label files (canvas, metadata, GT, padding mask,
+labels) against the frozen `artifacts_sha256`, and refuses if a result
+already exists for that registration. A second process on the same
+registration is refused while the first holds the pass; the operating
+system drops that lock if the first one dies, so a crashed pass resumes.
+Resuming continues the same pass with the same filler implementations. A
+new pass needs a new corpus state.
 
 `families_available` counts hold-out families with at least one scorable
 `FULL` edge, from labels only. Every pass-rule metric is a `FULL`-edge
@@ -204,7 +218,9 @@ dev runs, written last and in one step, and it passes the export validator.
 Its per-page rows are in `pages.csv` beside it, and `registration.json` names
 the registration that folder belongs to. A partial `pages.csv` from the same
 registration means resume, one from anywhere else means refuse, and a result
-file means refuse. Only hold-out pages and the registered methods enter the
+file means refuse. The preflight runs until the first hold-out row is saved,
+so a pass that stopped before scoring anything still checks its fillers on a
+dev page first. Only hold-out pages and the registered methods enter the
 verdict. The preflight also stops a filler that changes a trim pixel.
 
 ## Growing the corpus
@@ -221,7 +237,12 @@ labels for new pages, then splits, then the manifest. The manifest rows
 carry each page's split, and a re-cluster makes `splits.load()` refuse the
 old splits. A dev run scores the dev split as often as you like and reports
 `sd_family` for the paired difference, which is the input to `power` and
-`register`.
+`register`. A run ID resumes: repeating `--dev dev1` scores only the
+(page, filler) pairs it has not scored yet, so each filler revision needs a
+new run ID. `<run>/fillers.json` records each filler (an external one by its
+command and the content of the files the command names), and the run refuses
+to resume with another implementation, or once the split moved under it, so
+a stale run ID fails rather than reporting old rows.
 
 `intake` is incremental. A file whose size and mtime match its last
 inventory record keeps its hash; `intake --rehash` hashes everything again
@@ -279,7 +300,11 @@ counts.
   one string allowlist with no whitespace. `census_c0.json` is regenerated
   so its five bare cells carry `n_families`.
 - Labels. A filler sees trim content only. `sealed()` is the tripwire for
-  in-process fillers. `SubprocessFiller` is the isolation for medic.
+  in-process fillers. `SubprocessFiller` keeps bleedBENCH out of the
+  filler's process, but it is not a sandbox: the command runs with the
+  judge's filesystem permissions and could read `_private/label_store`
+  directly. An untrusted filler needs its own filesystem boundary (another
+  user account, a container).
 - Gates. `gate.assert_gate_code` was never called. The gate is gone, and the
   pre-registration replaces its job of fixing the rule before the numbers.
 - Split hygiene. A family never spans dev and test. `splits.load()` refuses

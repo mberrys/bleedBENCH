@@ -4,7 +4,8 @@ Checks the staged file list (or paths given on the command line) for:
   - anything inside _corpus/, _private/, runs/ or .venv/, including nested and absolute paths
   - images, PDFs, archives, model weights, design files
   - files over 2 MB
-  - private tokens (client names etc.) listed in _private/tokens.txt, one per line, if present
+  - private tokens (client names etc.) listed in _private/tokens.txt, one per line, if present,
+    in the name or the bytes of every file that is not already blocked as a binary type
 
 Staged mode reads the bytes from the git index, not the working tree, so a post-stage edit
 cannot hide a violation. Explicit paths are read from disk.
@@ -21,8 +22,6 @@ BAD_DIRS = {"_corpus", "_private", "runs", ".venv"}
 BAD_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".webp", ".gif", ".psd", ".svg",
            ".pdf", ".zip", ".pptx", ".ckpt", ".pt", ".pth", ".safetensors", ".onnx",
            ".npy", ".npz", ".pkl"}
-TEXT_EXT = {".md", ".json", ".csv", ".py", ".txt", ".toml", ".yaml", ".yml", ".cfg", ".ini",
-            ".ipynb", ".rst", ".html", ".js", ".ts", ".sql", ".tex", ".log", ".sh"}
 MAX_BYTES = 2 * 1024 * 1024
 
 
@@ -71,7 +70,7 @@ def check(paths: list[str], from_index: bool = False) -> list[str]:
             continue
         if len(data) > MAX_BYTES:
             errs.append(f"{rel}: larger than 2 MB")
-        if toks and suffix in TEXT_EXT:
+        if toks and suffix not in BAD_EXT:       # any text format, .jsonl included
             text = data.decode("utf-8", errors="ignore").lower()
             hit = [t for t in toks if t in text or t in norm.lower()]
             if hit:

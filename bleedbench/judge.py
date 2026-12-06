@@ -16,9 +16,11 @@ pass on the hold-out.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -42,7 +44,7 @@ from .harness import metrics as M
 from .harness import stats
 from .harness.learned import sealed
 from .privacy import K_ANON_FAMILIES, validate_export, write_export
-from .store import InputStore, LabelStore, band
+from .store import InputStore, LabelStore, artifacts_sha, band
 
 # Trim context beside each strip. The seam pairs read 1 px, prepare() keeps 8, and the content
 # class reads a 64 px known band, so the window carries 64 and the metrics are unchanged by it.
@@ -99,11 +101,24 @@ def split_command(command: str) -> list[str]:
 class SubprocessFiller:
     """A filler in its own process. `command <dir>` reads dir/page.png and dir/args.json
     ({"trim": [x0, y0, x1, y1], "bleed_px": b}) and writes dir/out.png. Nothing of bleedBENCH
-    runs in that process, and it inherits BLEEDBENCH_INFERENCE=1 from sealed()."""
+    runs in that process, and it inherits BLEEDBENCH_INFERENCE=1 from sealed(). It is not a
+    sandbox: the command has the judge's filesystem permissions."""
 
     def __init__(self, command: str | list[str], timeout_s: float = 600):
         self.command = split_command(command) if isinstance(command, str) else [str(c) for c in command]
         self.timeout_s = timeout_s
+
+    def identity(self) -> str:
+        """The command and the content of every file it names (the program found on PATH), so a
+        script replaced at the same path is another filler. Files the program opens on its own
+        (imports, weights) are not covered."""
+        h = hashlib.sha256()
+        for i, tok in enumerate(self.command):
+            p = Path((shutil.which(tok) if i == 0 else None) or tok)
+            h.update(tok.encode("utf-8") + b"|")
+            if p.is_file():
+                h.update(hashlib.sha256(p.read_bytes()).digest())
+        return "command:" + h.hexdigest()
 
     def __call__(self, page: np.ndarray, trim: TrimBox, bleed_px: int) -> np.ndarray:
         with tempfile.TemporaryDirectory(prefix="bleedbench-fill-") as tmp:
@@ -130,6 +145,19 @@ def filler(spec: str) -> tuple[str, Filler]:
     if name not in PAGE_FILLERS:
         raise ValueError(f"unknown filler {name!r}; classical: {sorted(PAGE_FILLERS)}; external: name=command")
     return name, PAGE_FILLERS[name]
+
+
+def identity(name: str, fn: Filler) -> str:
+    """What a run records for each method, so it never resumes rows from another implementation."""
+    if isinstance(fn, SubprocessFiller):
+        return fn.identity()
+    if PAGE_FILLERS.get(name) is fn:
+        return f"classical:{name}"
+    return f"python:{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', type(fn).__qualname__)}"
+
+
+class StaleRun(RuntimeError):
+    """A run folder whose saved rows came from another filler or another split."""
 
 
 # --- one page --------------------------------------------------------------------------------------
@@ -322,14 +350,33 @@ def _write_rows(path: Path, rows: list[dict]) -> None:
 def run(run_id: str, page_keys: list[str], fillers: dict[str, Filler], split: dict[str, dict], *,
         inputs: InputStore | None = None, labels: LabelStore | None = None, root: Path | None = None,
         incumbent: str = INCUMBENT) -> list[dict]:
-    """Score every filler, and the incumbent, on every page. Rows go to <root>/pages.csv, one
-    page at a time; a second call with the same root does only the missing (page, method) pairs."""
+    """Score every filler, and the incumbent, on every page, and return the rows of these pages
+    and methods. Rows go to <root>/pages.csv, one page at a time; a second call with the same root
+    does only the missing (page, method) pairs. It refuses to reuse a row scored on another split
+    or family, or by another implementation of its method (<root>/fillers.json records each one):
+    a changed filler or a rebuilt split needs a new run ID."""
     root = Path(root) if root is not None else private_dir("runs", run_id)
     root.mkdir(parents=True, exist_ok=True)
     path = root / "pages.csv"
     methods: dict[str, Filler] = {incumbent: PAGE_FILLERS[incumbent]}
     methods.update({k: v for k, v in fillers.items() if k != incumbent})
     rows = read_rows(path)
+    moved = {r["page_key"] for r in rows if r["page_key"] not in split
+             or (split[r["page_key"]]["split"], split[r["page_key"]]["family"]) != (r["split"], r["family"])}
+    if moved:
+        raise StaleRun(f"run {run_id} was scored on another split ({len(moved)} pages moved); use a new run id")
+    wanted = set(page_keys)
+    ids_path = root / "fillers.json"
+    known = json.loads(ids_path.read_text(encoding="utf-8")) if ids_path.exists() else {}
+    ids = {m: identity(m, fn) for m, fn in methods.items()}
+    reused = {r["method"] for r in rows if r["page_key"] in wanted and r["method"] in methods}
+    changed = sorted(m for m in reused if known.get(m) != ids[m])
+    if changed:
+        raise StaleRun(f"run {run_id} holds rows of {changed} from another implementation (or none was "
+                       "recorded); use a new run id")
+    tmp = ids_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({**known, **ids}, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, ids_path)                 # recorded before the first new row
     _write_rows(path, rows)                   # drops a torn tail before appending
     done = {(r["page_key"], r["method"]): r for r in rows}
     inputs = inputs or InputStore()
@@ -355,7 +402,7 @@ def run(run_id: str, page_keys: list[str], fillers: dict[str, Filler], split: di
                 w.writerow(row)
                 done[(key, row["method"])] = row
             fh.flush()
-    return read_rows(path)
+    return [r for r in read_rows(path) if r["page_key"] in wanted and r["method"] in methods]
 
 
 # --- summary ---------------------------------------------------------------------------------------
@@ -428,7 +475,8 @@ def summarise(rows: list[dict], incumbent: str = INCUMBENT, seed: int = 0, n_boo
 
 # --- passes ----------------------------------------------------------------------------------------
 def dev(run_id: str, fillers: dict[str, Filler], *, limit: int | None = None, **kw) -> dict:
-    """An unregistered run on the dev split. The hold-out is only scored through a registration."""
+    """An unregistered run on the dev split. The hold-out (always `test`, see `registration.freeze`)
+    is only scored through a registration. The summary covers this call's pages and methods."""
     split = S.load()
     keys = sorted(k for k, r in split.items() if r["split"] != S.HOLDOUT)[:limit]
     root = private_dir("runs", run_id)
@@ -439,17 +487,19 @@ def dev(run_id: str, fillers: dict[str, Filler], *, limit: int | None = None, **
 
 
 def verdict(rows: list[dict], method: str, reg: dict) -> dict:
-    """The frozen pass rule on one method: the one-sided bound of the paired difference is on the
-    right side of zero, and (when the rule asks) no page failed the trim or the contract. The
-    paired cell it used is returned beside it, suppressed under K families."""
+    """The frozen pass rule on one method: the paired difference rests on at least the rule's
+    `min_families` families, its one-sided bound is on the right side of zero, and (when the rule
+    asks) no page failed the trim or the contract. The paired cell it used is returned beside it,
+    suppressed under K families."""
     rule = reg["pass_rule"]
     p = paired(rows, method, reg["incumbent"], rule["metric"], rule["direction"], rule["level"],
                reg["seed"], reg["n_boot"])
-    bound_ok = p is not None and (p["bound"] < 0 if rule["direction"] == "lower" else p["bound"] > 0)
+    enough = p is not None and p["n_families"] >= rule.get("min_families", K_ANON_FAMILIES)
+    bound_ok = enough and (p["bound"] < 0 if rule["direction"] == "lower" else p["bound"] > 0)
     hard = [r for r in rows if r["method"] == method
             and (r["status"] != "ok" or (r["trim_violations"] or 0) > 0)]
     hard_ok = not hard or not rule.get("require_no_hard_fail", True)
-    why = [] if bound_ok else ["paired_bound"]
+    why = [] if bound_ok else ["paired_bound" if enough else "few_families"]
     why += [] if hard_ok else ["hard_fail"]
     cell = p if p is not None and p["n_families"] >= K_ANON_FAMILIES else {"suppressed": True}
     return {"pass": bound_ok and hard_ok, "reason": "+".join(why) or "met", f"paired_{rule['metric']}": cell}
@@ -464,7 +514,7 @@ def preflight(fillers: dict[str, Filler], split: dict[str, dict], holdout: str, 
     """Run every filler on one dev page before the hold-out pass. A filler that cannot produce a
     bled page (a mistyped command, a crash) would otherwise fail every hold-out page and spend
     the registration."""
-    key = min((k for k, r in split.items() if r["split"] != holdout), default=None)
+    key = min((k for k, r in split.items() if r["split"] not in (holdout, S.HOLDOUT)), default=None)
     if key is None:
         return
     page = load_page(key, inputs, labels)
@@ -480,45 +530,51 @@ def score(registration_id: str, fillers: dict[str, Filler], *, inputs: InputStor
           check_first: bool = True) -> dict:
     """The one scoring pass of a registration on its hold-out.
 
-    Refuses a tampered registration, a corpus or split that moved since it was frozen, a filler set
-    that is not the registered one, a filler that fails a dev page first, and a registration that
-    already has a result. The pass runs in _private/registered_runs/<id>/, apart from dev runs, and
-    that folder names its registration. A crashed pass resumes from its pages.csv; only the
-    hold-out pages and the registered methods enter the verdict; the result is written last, in
-    one step.
+    Refuses a tampered registration, a corpus, split or hold-out file that moved since it was
+    frozen, a filler set that is not the registered one, a filler that fails a dev page first, a
+    registration that already has a result, and a second process while one holds the pass. The
+    pass runs in _private/registered_runs/<id>/, apart from dev runs, and that folder names its
+    registration. A crashed pass resumes from its pages.csv (with the same filler implementations);
+    only the hold-out pages and the registered methods enter the verdict; the result is written
+    last, in one step.
     """
     reg = REG.load(registration_id, reg_root)
-    REG.check_state(reg)
+    if reg["holdout"] != S.HOLDOUT:
+        raise REG.RegistrationError(f"{registration_id} holds out {reg['holdout']!r}; dev runs read every "
+                                    f"split but {S.HOLDOUT!r}")
     if set(fillers) != set(reg["methods"]):
         raise REG.RegistrationError(f"registered methods {reg['methods']}, given {sorted(fillers)}")
     root = Path(root) if root is not None else private_dir(REGISTERED_RUNS, registration_id)
     root.mkdir(parents=True, exist_ok=True)
-    result_path = root / "result.json"
-    if result_path.exists():
-        raise REG.AlreadyScored(f"{registration_id} already has a result; a new pass needs a new registration")
-    owner = {"registration_id": registration_id, "frozen_sha256": reg["frozen_sha256"]}
-    owner_path = root / "registration.json"
-    resuming = (root / "pages.csv").exists()
-    if resuming and (not owner_path.exists() or json.loads(owner_path.read_text(encoding="utf-8")) != owner):
-        raise REG.RegistrationError(f"{root} holds rows that are not from {registration_id}'s pass")
-    split = S.load()
-    inputs = inputs or InputStore()
-    labels = labels or LabelStore()
-    if check_first and not resuming:
-        preflight(fillers, split, reg["holdout"], inputs, labels)
-    owner_path.write_text(json.dumps(owner, sort_keys=True) + "\n", encoding="utf-8")
-    keys = sorted(k for k, r in split.items() if r["split"] == reg["holdout"])
-    rows = run(registration_id, keys, fillers, split, inputs=inputs, labels=labels, root=root,
-               incumbent=reg["incumbent"])
-    wanted, allowed = set(keys), {*reg["methods"], reg["incumbent"]}
-    rows = [r for r in rows if r["page_key"] in wanted and r["method"] in allowed]
-    result = {"registration_id": registration_id, "manifest_sha256": reg["manifest_sha256"],
-              "splits_sha256": reg["splits_sha256"], "holdout": reg["holdout"],
-              "test": "one_sided_family_bootstrap",
-              "verdict": {m: verdict(rows, m, reg) for m in reg["methods"]},
-              "summary": summarise(rows, reg["incumbent"], reg["seed"], reg["n_boot"])}
-    validate_export(result)
-    tmp = result_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, result_path)
+    with REG.exclusive(root / ".pass.lock"):
+        result_path = root / "result.json"
+        if result_path.exists():
+            raise REG.AlreadyScored(f"{registration_id} already has a result; a new pass needs a new registration")
+        owner = {"registration_id": registration_id, "frozen_sha256": reg["frozen_sha256"]}
+        owner_path = root / "registration.json"
+        if (root / "pages.csv").exists() and (
+                not owner_path.exists() or json.loads(owner_path.read_text(encoding="utf-8")) != owner):
+            raise REG.RegistrationError(f"{root} holds rows that are not from {registration_id}'s pass")
+        split = S.load()
+        REG.check_state(reg)                    # after the load, so the split read is the frozen one
+        keys = sorted(k for k, r in split.items() if r["split"] == reg["holdout"])
+        inputs = inputs or InputStore()
+        labels = labels or LabelStore()
+        REG.check_artifacts(reg, artifacts_sha(keys, inputs, labels))
+        wanted, allowed = set(keys), {*reg["methods"], reg["incumbent"]}
+        started = any(r["page_key"] in wanted and r["method"] in allowed for r in read_rows(root / "pages.csv"))
+        if check_first and not started:
+            preflight(fillers, split, reg["holdout"], inputs, labels)
+        owner_path.write_text(json.dumps(owner, sort_keys=True) + "\n", encoding="utf-8")
+        rows = run(registration_id, keys, fillers, split, inputs=inputs, labels=labels, root=root,
+                   incumbent=reg["incumbent"])
+        result = {"registration_id": registration_id, "manifest_sha256": reg["manifest_sha256"],
+                  "splits_sha256": reg["splits_sha256"], "holdout": reg["holdout"],
+                  "test": "one_sided_family_bootstrap",
+                  "verdict": {m: verdict(rows, m, reg) for m in reg["methods"]},
+                  "summary": summarise(rows, reg["incumbent"], reg["seed"], reg["n_boot"])}
+        validate_export(result)
+        tmp = result_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, result_path)
     return result

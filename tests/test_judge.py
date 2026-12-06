@@ -240,6 +240,17 @@ def test_subprocess_filler_round_trip(tmp_path):
     assert np.array_equal(out, PAGE_FILLERS[INCUMBENT](page, TrimBox.of(page), 7))
 
 
+def test_a_filler_is_known_by_its_command_and_the_files_it_names(tmp_path):
+    script = tmp_path / "fill.py"
+    script.write_text(FILL_SCRIPT, encoding="utf-8")
+    f = judge.SubprocessFiller([sys.executable, str(script)])
+    first = judge.identity("cand", f)
+    assert first == judge.identity("cand", judge.SubprocessFiller([sys.executable, str(script)]))
+    script.write_text(FILL_SCRIPT + "\n# revised\n", encoding="utf-8")            # same path, new script
+    assert judge.identity("cand", f) != first
+    assert judge.identity("stretch", PAGE_FILLERS["stretch"]) == "classical:stretch"
+
+
 def test_subprocess_filler_that_writes_nothing_breaks_the_contract(tmp_path):
     ins, lab, _ = put_page(tmp_path, "p:7")
     script = tmp_path / "nothing.py"

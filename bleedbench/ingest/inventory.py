@@ -63,9 +63,15 @@ def extract_zip(zpath: Path, out_root: Path, depth: int = 0, overwrite: bool = F
             target = dest.joinpath(*rel.parts)
             if overwrite or not target.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info) as src, open(target, "wb") as dst:
-                    for chunk in iter(lambda: src.read(1 << 20), b""):
-                        dst.write(chunk)
+                part = target.with_name(target.name + ".part")     # a stopped extraction keeps the old member
+                try:
+                    with zf.open(info) as src, open(part, "wb") as dst:
+                        for chunk in iter(lambda: src.read(1 << 20), b""):
+                            dst.write(chunk)
+                except BaseException:
+                    part.unlink(missing_ok=True)
+                    raise
+                os.replace(part, target)
             origin = f"zip:{zsha[:12]}"
             if target.suffix.lower() == ".zip":
                 found.append((target, origin))
@@ -96,7 +102,8 @@ def _unchanged(prev: dict | None, st) -> bool:
 
 def _zip_members(zsha: str, by_origin: dict[str, list[dict]], depth: int = 0) -> list[tuple[Path, str]] | None:
     """The members an unchanged archive was extracted to, in extract_zip's order (a nested archive
-    is followed by its own members), or None when any member is gone."""
+    is followed by its own members), or None when any member is gone or a nested archive changed
+    on disk (its stored member list would belong to its old hash)."""
     if depth > MAX_ZIP_DEPTH:
         return []
     out: list[tuple[Path, str]] = []
@@ -106,6 +113,8 @@ def _zip_members(zsha: str, by_origin: dict[str, list[dict]], depth: int = 0) ->
             return None
         out.append((p, r["origin"]))
         if r["ext"] == ".zip":
+            if not _unchanged(r, p.stat()):
+                return None
             nested = _zip_members(r["sha256"], by_origin, depth + 1)
             if nested is None:
                 return None

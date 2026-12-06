@@ -146,6 +146,35 @@ def test_rehash_extracts_archive_members_again(private):
     assert path.read_bytes() == b"%PDF-x" and again["sha256"] == member["sha256"]
 
 
+def test_a_stopped_re_extraction_keeps_the_old_member(private, monkeypatch):
+    from pathlib import Path
+    corpus = private / "corpus"
+    corpus.mkdir()
+    (corpus / "pack.zip").write_bytes(_zip({"x.pdf": b"%PDF-x"}))
+    path = Path(next(r for r in inventory.build(corpus) if r["relpath"].endswith("x.pdf"))["abspath"])
+
+    class Stopped(io.BytesIO):
+        def read(self, n=-1):
+            raise OSError("disk full")
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda self, info, *a, **k: Stopped())
+    with pytest.raises(OSError):
+        inventory.build(corpus, rehash=True)
+    assert path.read_bytes() == b"%PDF-x" and not list(path.parent.glob("*.part"))
+
+
+def test_a_nested_archive_changed_on_disk_lists_its_live_members(private):
+    corpus = private / "corpus"
+    corpus.mkdir()
+    (corpus / "outer.zip").write_bytes(_zip({"inner.zip": _zip({"a.pdf": b"%PDF-a"})}))
+    first = inventory.build(corpus)
+    inner = next(r for r in first if r["relpath"].endswith("inner.zip"))
+    __import__("pathlib").Path(inner["abspath"]).write_bytes(_zip({"b.pdf": b"%PDF-bb", "c.pdf": b"%PDF-c"}))
+    for _ in range(2):                                          # and it stays listed on the next build
+        names = {r["relpath"].rsplit("/", 1)[-1] for r in inventory.build(corpus)}
+        assert {"b.pdf", "c.pdf"} <= names
+
+
 def test_a_cache_from_an_older_writer_is_not_reused(private):
     import json
     corpus = private / "corpus"

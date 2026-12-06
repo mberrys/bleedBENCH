@@ -6,6 +6,7 @@ set raises, so inference subprocesses cannot read labels even by accident.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,9 @@ class InputStore:
     def has(self, key: str) -> bool:
         return (self.root / f"{_fn(key)}.png").exists()
 
+    def files(self, key: str) -> list[Path]:
+        return [self.root / f"{_fn(key)}.png", self.root / f"{_fn(key)}.json"]
+
 
 class LabelStore:
     def __init__(self, root: Path | None = None):
@@ -75,6 +79,22 @@ class LabelStore:
 
     def has(self, key: str) -> bool:
         return (self.root / f"{_fn(key)}.json").exists()
+
+    def files(self, key: str) -> list[Path]:
+        return [self.root / f"{_fn(key)}{s}" for s in (".png", ".padded.npy", ".json")]
+
+
+def artifacts_sha(keys, inputs: InputStore | None = None, labels: LabelStore | None = None) -> str:
+    """SHA-256 over every file the judge reads for these pages (input canvas and metadata, GT
+    canvas, padding mask, labels), by key and file name, so a registration can pin them."""
+    inputs = inputs or InputStore()
+    labels = labels or LabelStore()
+    h = hashlib.sha256()
+    for key in sorted(keys):
+        for p in (*inputs.files(key), *labels.files(key)):
+            h.update(f"{key}\0{p.name}\0".encode("utf-8"))
+            h.update(hashlib.sha256(p.read_bytes()).digest() if p.exists() else b"missing")
+    return h.hexdigest()
 
 
 def band(meta: dict) -> tuple[int, int]:
