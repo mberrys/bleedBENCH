@@ -103,6 +103,25 @@ def sha(rows: list[dict]) -> str:
     return hashlib.sha256(canonical(rows)).hexdigest()
 
 
+def refresh() -> dict:
+    """Bring the whole corpus state up to date, in the only order that works.
+
+    Families first (a new file may join or merge families), then labels for pages that have
+    none, then splits (built on that family assignment, so `splits.load()` accepts them), then
+    the manifest, whose rows carry each page's split.
+    """
+    fam = F.run()
+    try:
+        before = {r["page_key"] for r in LP.load()}
+    except FileNotFoundError:
+        before = set()
+    new = [r for r in LP.run() if r["page_key"] not in before]
+    sp = S.build()
+    s = build()
+    return {"families": fam["families"], "labelled": sum(1 for r in new if "edges" in r),
+            "label_errors": sum(1 for r in new if "error" in r), "splits": sp, "summary": s}
+
+
 def build() -> dict:
     r = rows()
     lines = [json.dumps(row, sort_keys=True, ensure_ascii=False) for row in r]
