@@ -124,14 +124,14 @@ def test_summary_cells_carry_k_families_or_are_suppressed(state):
 def _derivable(s: dict) -> list[str]:
     """Suppressed counts that sums and differences of the released numbers pin down exactly.
 
-    The public relations: each table adds up to its total, the two edge tables to the same
-    total (four edges per usable page), and the split sizes to the usable page count."""
+    The public relations: each table adds up to its total, the edge classes to four edges per
+    usable page, and the split sizes to the usable page count. A table derived from another
+    (art past the trim is FULL + AMBIGUOUS) must not be exported at all."""
     import numpy as np
     files, pages, edges, splits = s["files"], s["pages"], s["edges_usable"], s.get("splits", {})
-    art = {"art_past_trim", "ends_at_trim_or_paper"}
+    assert set(edges) <= {"FULL", "AMBIGUOUS", "NO_INK", "STOP"}, "a derived edge table is exported"
     tables = {"files": files["by_review"], "gt": pages["by_gt_source"], "elig": pages["by_eligibility"],
-              "cls": {k: v for k, v in edges.items() if k not in art},
-              "art": {k: v for k, v in edges.items() if k in art}, "split": splits}
+              "cls": edges, "split": splits}
     unknown = [(t, k) for t, cells in tables.items() for k, c in cells.items() if c.get("suppressed")]
     col = {u: i for i, u in enumerate(unknown)}
     n_x = len(unknown) + 1                       # + the usable page count, when it is hidden
@@ -163,7 +163,6 @@ def _derivable(s: dict) -> list[str]:
         u = [usable]
         equal([("split", k) for k in splits], u)
         equal([("cls", k) for k in tables["cls"]], u * 4)
-        equal([("art", k) for k in tables["art"]], u * 4)
     A = np.array(eqs)[:, :len(unknown)] if eqs else np.zeros((0, len(unknown)))
     rank = np.linalg.matrix_rank(A) if len(A) else 0
     out = []

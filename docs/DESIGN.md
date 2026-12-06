@@ -225,8 +225,12 @@ old splits. A dev run scores the dev split as often as you like and reports
 
 `intake` is incremental. A file whose size and mtime match its last
 inventory record keeps its hash; `intake --rehash` hashes everything again
-(after a restore that kept both). A file whose content the corpus still
-holds is not copied, and a name clash never overwrites. `manifest build`
+and re-extracts every archive member (after a restore that kept both). The
+inventory is written in one step, and its records carry the cache version
+that wrote them: records from an older writer are never reused, so the first
+run after an upgrade hashes and lists everything once. A file whose content
+the corpus still holds (a copy the inventory saw still hashes to it) is not
+copied, and a name clash never overwrites. `manifest build`
 re-clusters families, labels pages that have no label yet, writes the
 manifest, rebuilds the splits, and prints the power line for the hold-out.
 
@@ -236,7 +240,9 @@ and per page the trim size in inches, the bleed inset in inches per edge,
 the scored ring width in pixels, the ground-truth source, the edge class and
 the invalid reasons per edge (the judge reads both, so a registration's
 manifest digest covers them), and `art_past_trim` per edge (true when the
-class is `FULL`). An inferred-trim page's trim size is the media less the
+class is `FULL` or `AMBIGUOUS`). The exported summary counts edge classes
+only: art past the trim is the sum of two classes, so counting it too would
+give a suppressed class back. An inferred-trim page's trim size is the media less the
 standard bleed. Manifest version 4 added the per-edge reasons and that trim
 size, so a manifest built before it reads as stale until `manifest build`
 runs. Rows

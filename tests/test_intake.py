@@ -119,3 +119,44 @@ def test_rehash_sees_a_replacement_that_kept_size_and_mtime(private):
     assert inventory.build(corpus)[0]["sha256"] == first        # the cache cannot tell
     assert inventory.build(corpus, rehash=True)[0]["sha256"] == inventory.sha256_file(f) != first
     assert not list((private / "_private").glob("*.tmp"))       # written in one step
+
+
+def test_a_corpus_copy_changed_in_place_does_not_block_the_original(private):
+    corpus = private / "corpus"
+    (corpus / "old").mkdir(parents=True)
+    (corpus / "old" / "job.pdf").write_bytes(b"%PDF-old")
+    inventory.build(corpus)
+    (corpus / "old" / "job.pdf").write_bytes(b"%PDF-edited")     # the inventory still has the old hash
+    src = private / "incoming"
+    src.mkdir()
+    (src / "job.pdf").write_bytes(b"%PDF-old")
+    c = intake.add([src / "job.pdf"], batch="old", corpus=corpus)
+    assert c["copied"] == 1 and c["renamed"] == 1
+    assert sorted(p.read_bytes() for p in (corpus / "old").glob("job*.pdf")) == [b"%PDF-edited", b"%PDF-old"]
+
+
+def test_rehash_extracts_archive_members_again(private):
+    corpus = private / "corpus"
+    corpus.mkdir()
+    (corpus / "pack.zip").write_bytes(_zip({"x.pdf": b"%PDF-x"}))
+    member = next(r for r in inventory.build(corpus) if r["relpath"].endswith("x.pdf"))
+    path = __import__("pathlib").Path(member["abspath"])
+    path.write_bytes(b"%PDF-tampered")                          # the extracted copy drifts
+    again = next(r for r in inventory.build(corpus, rehash=True) if r["relpath"].endswith("x.pdf"))
+    assert path.read_bytes() == b"%PDF-x" and again["sha256"] == member["sha256"]
+
+
+def test_a_cache_from_an_older_writer_is_not_reused(private):
+    import json
+    corpus = private / "corpus"
+    corpus.mkdir()
+    (corpus / "pack.zip").write_bytes(_zip({"x.pdf": b"%PDF-x", "y.pdf": b"%PDF-y"}))
+    full = inventory.build(corpus)
+    assert len(full) == 3
+    # what a stopped run of the old writer could leave: the archive, one member, a torn line, no version
+    legacy = [{k: v for k, v in r.items() if k != "cache"} for r in full[:2]]
+    text = "".join(json.dumps(r) + "\n" for r in legacy) + '{"sha256": "ab'
+    (private / "_private" / "inventory.jsonl").write_text(text, encoding="utf-8")
+    rebuilt = inventory.build(corpus)
+    assert sorted(r["relpath"] for r in rebuilt) == sorted(r["relpath"] for r in full)
+    assert all(r["cache"] == inventory.CACHE for r in rebuilt)

@@ -160,9 +160,11 @@ def check() -> dict:
 def summary(rows: list[dict]) -> dict:
     """Exportable counts. Every cell names the families behind it or is suppressed.
 
-    Each table is a partition whose total is public (files.total, pages.total, the other edge
-    partition, the split sizes), so a lone suppressed cell could be read back by subtraction.
-    `_cells` therefore hides further cells until the hidden ones together cover K families.
+    Each table is a partition whose total is public (files.total, pages.total, four edges per
+    usable page, the split sizes), so a lone suppressed cell could be read back by subtraction.
+    `_cells` therefore hides further cells until the hidden ones together cover K families. No
+    table is a function of another: art past the trim is FULL plus AMBIGUOUS, so counting it
+    would give a hidden class back, and it is left to the per-page rows.
     """
     fams = lambda pred: len({r["family_id"] for r in rows if pred(r)})
     n_all = fams(lambda r: True)
@@ -182,10 +184,7 @@ def summary(rows: list[dict]) -> dict:
                                            pinned={"real_bleedbox"}),
                     "by_eligibility": _cells(((p.get("eligibility"), r["family_id"]) for r, p in pages),
                                              pinned={S.USABLE})}
-    out["edges_usable"] = {
-        **_cells((cls, r["family_id"]) for r, p in usable for cls in p["edge_class"].values()),
-        **_cells(("art_past_trim" if v else "ends_at_trim_or_paper", r["family_id"])
-                 for r, p in usable for v in p["art_past_trim"].values())}
+    out["edges_usable"] = _cells((cls, r["family_id"]) for r, p in usable for cls in p["edge_class"].values())
     out["splits"] = _cells((p["split"], r["family_id"]) for r, p in usable if p["split"])
     return out
 

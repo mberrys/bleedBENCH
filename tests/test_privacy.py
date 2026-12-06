@@ -50,3 +50,13 @@ def test_export_rejects_a_numeric_cell_without_n_families():
             validate_export(bad)
     validate_export({"method": {"bootstrap_draws": 2000}})            # method metadata is not a cell
     validate_export({"group": {"pages": 3, "cell": {"p": 0.5, "n_families": 6}}})   # groups carry totals
+
+
+def test_a_cell_that_holds_an_interval_still_needs_its_families():
+    from bleedbench.privacy import ExportViolation, validate_export
+    with pytest.raises(ExportViolation):
+        validate_export({"p": 0.5, "ci95": [0.1, 0.9]})
+    with pytest.raises(ExportViolation):
+        validate_export({"x": {"mean": 1.0, "ci95": [0.5, 1.5], "n_families": 3}})
+    validate_export({"x": {"mean": 1.0, "ci95": [0.5, 1.5], "n_families": 5}})
+    validate_export({"method": {"draws": 2000, "levels": [0.025, 0.975]}})          # describes the method

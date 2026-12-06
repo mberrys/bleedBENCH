@@ -56,8 +56,9 @@ def validate_export(obj: Any, where: str = "$") -> None:
 
     Rules: no key that suggests a path/name/free text; keys and values must pass the same
     string allowlist; a suppressed cell holds exactly {"suppressed": true}; every leaf object
-    (all values scalar) that carries a number is a cell and must carry `n_families >=
-    K_ANON_FAMILIES`, unless it is listed in _META_KEYS.
+    (values scalar, or lists of scalars such as an interval) that carries a number, in a value
+    or in such a list, is a cell and must carry `n_families >= K_ANON_FAMILIES`, unless it is
+    listed in _META_KEYS.
     """
     if isinstance(obj, dict):
         if obj.get("suppressed") is True:
@@ -65,8 +66,10 @@ def validate_export(obj: Any, where: str = "$") -> None:
                 raise ExportViolation(f"{where}: suppressed cell carries extra fields {sorted(obj)}")
         elif "suppressed" in obj:
             raise ExportViolation(f"{where}: suppressed must be exactly True")
-        leaf = all(not isinstance(v, (dict, list)) for v in obj.values())
-        numeric = any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in obj.values())
+        flat = [v for v in obj.values() if not isinstance(v, list)] + [
+            x for v in obj.values() if isinstance(v, list) for x in v]
+        leaf = all(not isinstance(v, (dict, list)) for v in flat)
+        numeric = any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in flat)
         if leaf and numeric and not obj.get("suppressed"):
             if not _is_meta(where) and (not isinstance(obj.get("n_families"), int)
                                         or obj["n_families"] < K_ANON_FAMILIES):

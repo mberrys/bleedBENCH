@@ -1,0 +1,83 @@
+{
+ "edges_usable": {
+  "AMBIGUOUS": {
+   "suppressed": true
+  },
+  "FULL": {
+   "n": 325,
+   "n_families": 18
+  },
+  "NO_INK": {
+   "suppressed": true
+  },
+  "STOP": {
+   "n": 290,
+   "n_families": 19
+  }
+ },
+ "files": {
+  "by_review": {
+   "exclude": {
+    "suppressed": true
+   },
+   "include": {
+    "n": 277,
+    "n_families": 90
+   },
+   "unreviewed": {
+    "suppressed": true
+   }
+  },
+  "n_families": 106,
+  "total": 493
+ },
+ "manifest_sha256": "263b38085ed3b56d53d3ac5fbeb2032c361ca085a361a5f65b20a698bd07fcaf",
+ "manifest_version": 3,
+ "pages": {
+  "by_eligibility": {
+   "no_real_bleed": {
+    "n": 415,
+    "n_families": 74
+   },
+   "unlabelled": {
+    "suppressed": true
+   },
+   "unverified_trim": {
+    "suppressed": true
+   },
+   "usable": {
+    "n": 165,
+    "n_families": 34
+   }
+  },
+  "by_gt_source": {
+   "inferred_trim": {
+    "suppressed": true
+   },
+   "none": {
+    "suppressed": true
+   },
+   "pseudo": {
+    "n": 415,
+    "n_families": 74
+   },
+   "real_bleedbox": {
+    "n": 165,
+    "n_families": 34
+   }
+  },
+  "n_families": 106,
+  "total": 766
+ },
+ "protocol": "bleedbench-v3",
+ "splits": {
+  "dev": {
+   "n": 116,
+   "n_families": 16
+  },
+  "test": {
+   "n": 49,
+   "n_families": 18
+  }
+ }
+}

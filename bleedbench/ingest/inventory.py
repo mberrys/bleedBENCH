@@ -1,8 +1,11 @@
 """Inventory the raw corpus: hash every file, extract archives safely, mark exact duplicates.
 
 Incremental: a file with the same size and mtime as its last record is not hashed again. A copy
-that keeps both (a restore that resets the mtime) needs `build(rehash=True)` (`intake --rehash`).
-The file is replaced in one step, so a stopped run never leaves a partial cache behind.
+that keeps both (a restore that resets the mtime) needs `build(rehash=True)` (`intake --rehash`),
+which also extracts every archive member again over what is on disk.
+The file is replaced in one step, so a stopped run never leaves a partial cache behind. Records
+carry the cache version that wrote them; one from an older writer (which could stop half way)
+is never reused, so the first run after an upgrade hashes and lists everything once.
 
 Output: _private/inventory.jsonl, one record per file (including files extracted from zips).
 """
@@ -20,6 +23,7 @@ from ..config import CORPUS, private_dir
 PRINT_EXT = {".pdf", ".png", ".jpg", ".jpeg"}
 MAX_ZIP_DEPTH = 4
 MAX_MEMBER_BYTES = 2 * 1024**3
+CACHE = 2                     # records written in one step; older ones are hashed again
 
 
 def sha256_file(p: Path) -> str:
@@ -41,8 +45,9 @@ def _safe_member(name: str) -> PurePosixPath | None:
     return p
 
 
-def extract_zip(zpath: Path, out_root: Path, depth: int = 0) -> list[tuple[Path, str]]:
-    """Extract one archive (and nested archives) under out_root/<sha12>/. Returns (path, origin)."""
+def extract_zip(zpath: Path, out_root: Path, depth: int = 0, overwrite: bool = False) -> list[tuple[Path, str]]:
+    """Extract one archive (and nested archives) under out_root/<sha12>/. Returns (path, origin).
+    A member already on disk is kept unless `overwrite`."""
     if depth > MAX_ZIP_DEPTH:
         return []
     zsha = sha256_file(zpath)
@@ -56,7 +61,7 @@ def extract_zip(zpath: Path, out_root: Path, depth: int = 0) -> list[tuple[Path,
             if rel is None or rel.name.startswith("._") or "__MACOSX" in rel.parts:
                 continue
             target = dest.joinpath(*rel.parts)
-            if not target.exists():
+            if overwrite or not target.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info) as src, open(target, "wb") as dst:
                     for chunk in iter(lambda: src.read(1 << 20), b""):
@@ -64,7 +69,7 @@ def extract_zip(zpath: Path, out_root: Path, depth: int = 0) -> list[tuple[Path,
             origin = f"zip:{zsha[:12]}"
             if target.suffix.lower() == ".zip":
                 found.append((target, origin))
-                found.extend(extract_zip(target, out_root, depth + 1))
+                found.extend(extract_zip(target, out_root, depth + 1, overwrite))
             else:
                 found.append((target, origin))
     return found
@@ -74,12 +79,18 @@ def _stored() -> list[dict]:
     path = private_dir() / "inventory.jsonl"
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:            # a torn line from an older writer: the rest is redone
+            break
+    return out
 
 
 def _unchanged(prev: dict | None, st) -> bool:
-    """Same size and modification time as when the file was last hashed."""
-    return (prev is not None and prev.get("bytes") == st.st_size
+    """Same size and modification time as when the file was last hashed, by this cache version."""
+    return (prev is not None and prev.get("cache") == CACHE and prev.get("bytes") == st.st_size
             and prev.get("mtime_ns") == st.st_mtime_ns)
 
 
@@ -126,7 +137,7 @@ def build(corpus: Path = CORPUS, rehash: bool = False) -> list[dict]:
         rel = nfc(p.relative_to(corpus).as_posix())
         prev = stored.get((rel, "corpus"))
         members = _zip_members(prev["sha256"], by_origin) if _unchanged(prev, p.stat()) else None
-        files.extend(members if members is not None else extract_zip(p, unz))
+        files.extend(members if members is not None else extract_zip(p, unz, overwrite=rehash))
     records, first_by_sha = [], {}
     for p, origin in files:
         base = corpus if origin == "corpus" else unz
@@ -143,6 +154,7 @@ def build(corpus: Path = CORPUS, rehash: bool = False) -> list[dict]:
             "abspath": str(p),
             "dup_of": first_by_sha.get(sha),
             "mtime_ns": st.st_mtime_ns,
+            "cache": CACHE,
         }
         first_by_sha.setdefault(sha, rel)
         records.append(rec)

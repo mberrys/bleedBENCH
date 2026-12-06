@@ -2,10 +2,11 @@
 
 `add` copies only files whose type the judge can use (and archives, which may hold them) under
 <corpus>/<batch>/, keeping each path relative to the folder it was given in. A file whose content
-is already in the corpus (by the inventory, and still on disk) is skipped; a different file with
-a name already taken gets its hash appended. `run` then rebuilds the inventory (incremental, or
-every file hashed again with `rehash`), probes every page, and refreshes the private contact
-sheet. Counts only, never file names.
+the corpus already holds (a copy the inventory saw is still there with that hash) is skipped; a
+different file with a name already taken gets its hash appended, and a taken name is never
+overwritten. `run` then rebuilds the inventory (incremental, or every file hashed and extracted
+again with `rehash`), probes every page, and refreshes the private contact sheet. Counts only,
+never file names.
 """
 from __future__ import annotations
 
@@ -32,25 +33,32 @@ def _walk(path: Path):
         raise FileNotFoundError(f"nothing to add at {path}")
 
 
-def _known_shas() -> set[str]:
-    """Hashes the corpus still holds: an inventoried copy that was deleted since does not count."""
+def _inventoried() -> dict[str, list[Path]]:
+    """Where the inventory last saw each hash."""
+    out: dict[str, list[Path]] = {}
     try:
-        return {r["sha256"] for r in inventory.load() if Path(r["abspath"]).exists()}
+        for r in inventory.load():
+            out.setdefault(r["sha256"], []).append(Path(r["abspath"]))
     except FileNotFoundError:
-        return set()
+        pass
+    return out
 
 
-def _target(path: Path, sha: str) -> tuple[Path | None, bool]:
-    """Where to copy a file with this hash: (None, _) when an identical copy is already there,
-    else the first free name, its hash appended (and a counter after that) on a clash."""
+def _held(sha: str, where: dict[str, list[Path]]) -> bool:
+    """The corpus still holds this content: a copy the inventory saw is there and still hashes to
+    it (one deleted or changed since does not count)."""
+    return any(p.exists() and inventory.sha256_file(p) == sha for p in where.get(sha, ()))
+
+
+def _target(path: Path, sha: str) -> tuple[Path, bool]:
+    """Where a file with this hash goes: an identical copy already there (it exists), else the
+    first free name, its hash appended (and a counter after that) on a clash."""
     renamed = False
     for i in range(1000):
         cand = path if i == 0 else path.with_name(
             f"{path.stem}-{sha[:8]}{'' if i == 1 else f'-{i}'}{path.suffix}")
-        if not cand.exists():
+        if not cand.exists() or inventory.sha256_file(cand) == sha:
             return cand, renamed
-        if inventory.sha256_file(cand) == sha:
-            return None, renamed
         renamed = True
     raise FileExistsError(f"no free name for {path.name}")
 
@@ -59,7 +67,7 @@ def add(paths, batch: str | None = None, corpus: Path | None = None) -> dict:
     """Copy print files under <corpus>/<batch>/. Returns counts."""
     batch = batch or datetime.date.today().isoformat()
     corpus = Path(corpus) if corpus is not None else CORPUS
-    known = _known_shas()
+    where = _inventoried()
     counts = {"batch": batch, "copied": 0, "skipped_duplicate": 0, "skipped_type": 0, "renamed": 0}
     for given in map(Path, paths):
         root = given if given.is_dir() else given.parent
@@ -68,12 +76,12 @@ def add(paths, batch: str | None = None, corpus: Path | None = None) -> dict:
                 counts["skipped_type"] += 1
                 continue
             sha = inventory.sha256_file(p)
-            if sha in known:
+            if _held(sha, where):
                 counts["skipped_duplicate"] += 1
                 continue
             target, renamed = _target(corpus / batch / p.relative_to(root), sha)
-            known.add(sha)
-            if target is None:
+            where[sha] = [target]
+            if target.exists():
                 counts["skipped_duplicate"] += 1
                 continue
             counts["renamed"] += renamed
