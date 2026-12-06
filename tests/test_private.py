@@ -69,3 +69,18 @@ def test_aggregates_pass_export_validator():
     from bleedbench.privacy import validate_export
     for f in AGGREGATES.glob("*.json"):
         validate_export(json.loads(f.read_text(encoding="utf-8")))
+
+
+def test_manifest_matches_the_private_state():
+    from bleedbench import manifest
+    assert manifest.check()["ok"]
+
+
+def test_judge_scores_live_dev_pages(S, tmp_path):
+    from bleedbench import judge
+    from bleedbench.baselines.classical import PAGE_FILLERS
+    keys = sorted(k for k, r in S.items() if r["split"] == "dev")[:3]
+    rows = judge.run("private-smoke", keys, {"stretch": PAGE_FILLERS["stretch"]}, S, root=tmp_path)
+    assert len(rows) == 2 * len(keys)
+    assert all(r["status"] == "ok" and r["trim_violations"] == 0 for r in rows)
+    assert all((r["mae"] is None) == (r["n_full"] == 0) for r in rows)

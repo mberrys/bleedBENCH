@@ -23,15 +23,15 @@ measurements that did work are kept.
 
 ```text
 bleedbench/
-  __main__.py        CLI: init-salt, intake, review, manifest, register, score, power
+  __main__.py        CLI: init-salt, intake, review, manifest build|check, power, register, score
   config.py          paths, bleed_px
   colour.py          CIEDE2000
-  geometry.py        Geometry, canvas_masks, rot, unrot (tile placement removed)
+  geometry.py        TrimBox, Geometry, canvas_masks, rot, unrot (tile placement removed)
   content.py         content class of a strip from its GT (moved out of features.py)
   privacy.py         hashed ids, strict export validator
   store.py           InputStore, LabelStore (label access refused during inference)
   seeds.py
-  ingest/            inventory, exclusions, probe, review queue
+  ingest/            intake, inventory (incremental), exclusions, probe, review queue
   render/            trim-aligned PDF render
   label/             edge classes, vector evidence, render + label pipeline
   families.py        client-family clustering
@@ -41,7 +41,7 @@ bleedbench/
   judge.py           NEW  Filler contract, incumbent, scorer, runner
   registration.py    NEW  frozen pre-registration, one scoring pass per hold-out
   power.py           NEW  families needed for an effect size
-  baselines/         classical fills as fillers (edge_repeat, stretch, mirror, ...)
+  baselines/         classical fills as page fillers; edge_repeat is the incumbent
   harness/metrics.py per-strip metrics A to D, restraint, severe
   harness/stats.py   Clopper-Pearson, ICC, family-cluster bootstrap
   harness/learned.py sealed(): label-store tripwire around a filler call
@@ -88,8 +88,8 @@ def fill(page: np.ndarray, trim: TrimBox, bleed_px: int) -> np.ndarray
   offset `(b, b)` are bit-identical to the input.
 
 This is medic's existing `fill(image, trim, bleed_px)` signature, so medic's
-fills plug in without a wrapper. bleedBENCH defines its own `TrimBox` and
-never imports medic.
+fills plug in without a wrapper. bleedBENCH defines its own `TrimBox`
+(`geometry.TrimBox`) and never imports medic.
 
 Two ways to supply a filler.
 
@@ -111,7 +111,13 @@ page. Then it checks four things.
 1. **Trim untouched.** The output shape is right and every trim pixel equals
    the input. One changed pixel fails the page.
 2. **Paper edges stay paper.** On each edge labelled `NO_INK`, count ring
-   pixels more than 2 ΔE00 from paper (`stop_false_ink`, `stop_blob_px`).
+   pixels more than 2 ΔE00 from paper where the real bleed is paper, 1 px
+   clear of the real bleed's own ink (`no_ink_false_ink`, `no_ink_blob_px`).
+   As built, this is not v2.1's `stop_false_ink`, which counted all ink.
+   On the live corpus that rule failed the real bleed itself on 3 of 18
+   pages. A `NO_INK` edge can carry a small inked feature (the class allows
+   2 percent of the trim edge), and the top and bottom strips own corners
+   that sit next to `FULL` sides.
 3. **Error inside the real bleed ring.** Each edge is a strip. The top and
    bottom strips include their corner squares, so the four strips partition
    the ring. Each strip is scored with the existing `metrics.prepare` and
@@ -119,10 +125,24 @@ page. Then it checks four things.
    the seam metrics have a known side. `FULL` edges carry the fidelity
    metrics (MAE, ΔE00, SSIM, seam step). `AMBIGUOUS` edges are measured and
    reported apart. `STOP` edges have no ground truth and are counted only.
+   An edge with a V5, V11 or V13 flag, or a scored width of 0, is not
+   scored, and render padding is masked out of every strip.
+   As built, the window carries 64 rows of trim, not 16. The metrics read
+   only 8 (`prepare` crops there), so they are unchanged. The content class
+   reads a 64 px known band, as it did on v2.1 tiles. A filler returns `b`
+   pixels and the canvas band is `B = b + a`. The apron beyond the output
+   is taken from ground truth, so SSIM windows at the outer edge of the
+   ring see neutral context, not black.
 4. **Intervals from whole families.** The unit is the page. The judge
    bootstraps families with `stats.cluster_bootstrap`, once for each method
    and once for the paired difference against the incumbent on the same
    pages, with the same seed so the draws pair.
+
+A page fails when a trim pixel changed, when the filler broke the contract
+(wrong shape or dtype, no output) or raised, or when it put ink on a
+`NO_INK` edge where the real bleed is paper. A page with no scored `FULL` edge has no MAE, not an MAE of 0,
+and drops out of the fidelity cells and the paired difference. The v2.1 A6
+absolute rules are kept as a diagnostic (`a6_fail`), not as a page failure.
 
 A page is severe when its MAE is more than `2 x incumbent MAE + 2` on the
 same page. The incumbent is `edge_repeat`, and it runs beside every method
@@ -141,11 +161,24 @@ A scoring pass on the hold-out needs a frozen registration first.
   "holdout": "test",
   "methods": ["medic_router"],
   "incumbent": "edge_repeat",
-  "pass_rule": {"kind": "paired_ci", "metric": "mae", "direction": "lower", "level": 0.95},
-  "power": {"effect_mae": 1.0, "sd_family_delta": 0.8, "families_needed": 12, "families_available": 7},
+  "pass_rule": {"kind": "paired_ci", "metric": "mae", "direction": "lower", "level": 0.95,
+                "require_no_hard_fail": true},
+  "power": {"metric": "mae", "effect": 1.0, "sd_family_delta": 0.8, "alpha": 0.05, "power": 0.8,
+            "families_needed": 6, "families_available": 13, "mde_available": 0.58},
+  "seed": 0,
+  "n_boot": 2000,
   "frozen_sha256": "<hash of this file with this field null>"
 }
 ```
+
+The pass rule is one-sided at `level`. For a lower-is-better metric, the
+95th percentile of the family-bootstrap paired difference must be below
+zero. That is the same one-sided α = 0.05 the power calculation assumes. A
+two-sided 95 percent interval would test at 0.025. With
+`require_no_hard_fail`, a hold-out page that failed the trim or the contract
+also fails the rule, so a filler cannot drop hard pages out of the paired
+difference by crashing on them. The percentile bootstrap is liberal with
+few families, which the `few_cluster` flag on every cell reports.
 
 `registration.freeze()` refuses a second registration for the same
 `(manifest_sha256, holdout)`. `judge.score()` checks the frozen hash, checks
@@ -153,16 +186,39 @@ that the manifest and splits on disk still match, and refuses if a result
 already exists for that registration. Resuming a crashed run continues the
 same pass. A new pass needs a new corpus state or a new hold-out name.
 
+`families_available` counts hold-out families with at least one scorable
+`FULL` edge, from labels only. Every pass-rule metric is a `FULL`-edge
+metric, so a family without one has no paired difference. On the current
+corpus that is 13 of the 18 hold-out families, and 5 of the 16 dev families.
+
+Before touching the hold-out, `score` runs every filler on one dev page.
+A filler that cannot produce a bled page there (a mistyped command, a
+crash) stops the pass, so it cannot fail every hold-out page and spend the
+registration.
+
 The judge evaluates the pass rule and writes `pass: true` or `false` beside
-the numbers it used. A rule that misses narrowly is written as a miss.
+the numbers it used, in the result's `verdict`, next to the paired cell for
+the registered metric. A rule that misses narrowly is written as a miss. The
+result is `_private/runs/<registration_id>/result.json`, written last and in
+one step, and it passes the export validator. Its per-page rows are in
+`pages.csv` beside it. A partial `pages.csv` means resume, and a result
+file means refuse.
 
 ## Growing the corpus
 
 ```bash
 python -m bleedbench intake <files or directories>   # copy, hash, probe, contact sheet
 # fill the decision column in _private/review/pii_queue.csv
-python -m bleedbench manifest build                  # families, labels, manifest, splits
+python -m bleedbench manifest build                  # families, labels, splits, manifest
+python -m bleedbench score --dev dev1 --filler stretch --filler "medic=python medic_fill.py"
 ```
+
+The order inside `manifest build` is forced. Families come first, then
+labels for new pages, then splits, then the manifest. The manifest rows
+carry each page's split, and a re-cluster makes `splits.load()` refuse the
+old splits. A dev run scores the dev split as often as you like and reports
+`sd_family` for the paired difference, which is the input to `power` and
+`register`.
 
 `intake` is incremental. Files already hashed are skipped. `manifest build`
 re-clusters families, labels pages that have no label yet, writes the
@@ -182,8 +238,11 @@ state.
 
 `power.families_needed(effect, sd_family_delta)` returns the number of
 families a one-sided paired test at α = 0.05 needs for 80 percent power to
-detect a per-family mean difference of `effect`, using the normal
-approximation with a small-sample correction. `power.mde(n, sd)` is the
+detect a per-family mean difference of `effect`. It uses the normal
+approximation with Guenther's small-sample correction,
+`n = ((z_0.95 + z_0.80) σ / δ)² + z_0.95² / 2`. A simulated paired t test
+confirms it gives about 80 percent power. For δ = 1.0 and σ = 0.8 that is
+6 families. `power.mde(n, sd)` is the
 inverse. `power.zero_event_families(target)` returns the smallest family
 count whose Clopper-Pearson upper bound on zero events is at most `target`.
 `sd_family_delta` comes from a dev run. The registration records all of it.
@@ -223,7 +282,10 @@ model architectures, the tile runner merge, the aggregate oracle and gate.
 New. `test_manifest`, `test_judge` (contract, trim identity, restraint,
 per-strip scoring, resume, sealed, subprocess round trip),
 `test_registration` (freeze, tamper, second registration refused, second
-pass refused), `test_power` (closed form against a simulated check).
+pass refused), `test_power` (closed form against a simulated check),
+`test_intake` (new files only, name clashes, incremental inventory). The
+private suite adds a manifest-current check and a judge run on live dev
+pages.
 
 ## Delivery
 
