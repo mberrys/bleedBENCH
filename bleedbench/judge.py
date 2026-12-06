@@ -246,14 +246,23 @@ def _config(fn) -> str:
     return "config:" + hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16] if parts else ""
 
 
+def _code_at(code) -> str:
+    """Where a code object starts in its file: its first line and, on that line, the column of
+    its first expression (a zero-width position is the interpreter's own), so two lambdas on one
+    line stay apart. Columns are source positions, the same in every Python version."""
+    cols = [c for line, _, c, end in code.co_positions()
+            if line == code.co_firstlineno and c is not None and (c, end) != (0, 0)]
+    return f"@{code.co_firstlineno}" + (f":{min(cols)}" if cols else "")
+
+
 def _where(fn) -> str:
-    """The module, qualified name and first line of the code under a filler's partials and
+    """The module, qualified name and start of the code under a filler's partials and
     wrappers, so two functions wrapped alike, or two lambdas of one scope, stay apart."""
     inner = inspect.unwrap(_unwrap(fn)[1])
     obj = inner if inspect.isroutine(inner) else type(inner)
     code = getattr(inner, "__code__", None)
     return f"{getattr(obj, '__module__', '?')}.{getattr(obj, '__qualname__', '?')}" + \
-        (f"@{code.co_firstlineno}" if code is not None else "")
+        (_code_at(code) if code is not None else "")
 
 
 def identity(name: str, fn: Filler) -> str:

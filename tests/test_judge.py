@@ -378,6 +378,14 @@ def test_partials_of_two_functions_in_one_file_stay_apart():
     la, lb = (lambda page, trim, bleed_px: page), \
         (lambda page, trim, bleed_px: page)
     assert judge.identity("l", la) != judge.identity("l", lb)                     # two lambdas of one scope
+    sa, sb = (lambda page, trim, bleed_px, k: page + 1), (lambda page, trim, bleed_px, k: page + 2)
+    assert judge.identity("s", functools.partial(sa, k=1)) != \
+        judge.identity("s", functools.partial(sb, k=1))                           # two on one line, alike
+    assert judge.identity("s", functools.partial(sa, k=1)) == judge.identity("s", functools.partial(sa, k=1))
+
+    def named(page, trim, bleed_px):                                                # a def keeps its plain line
+        return page
+    assert judge._where(named).endswith(f"@{named.__code__.co_firstlineno}")
 
 
 def test_a_call_for_no_pages_cannot_swap_a_method(tmp_path):

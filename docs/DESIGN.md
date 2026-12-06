@@ -249,7 +249,7 @@ method, whichever pages a call asks for, or once the split moved under it,
 so a stale run ID fails rather than reporting old rows. An external filler is
 recorded by its command, the content of the files the command names, and
 every file or folder pinned with `--pin NAME=PATH`. A Python filler is
-recorded by the module, name and first line of the code under its partials,
+recorded by the module, name and start (line and column) of the code under its partials,
 the source file that defines it, its configuration and its `pins` attribute. The configuration is its `version` attribute when
 it declares one (for a bound method, its instance's). Otherwise it is a
 partial's arguments and the attributes of a callable object or of the
