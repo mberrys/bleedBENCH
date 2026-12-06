@@ -1,0 +1,509 @@
+"""The judge: hand a filler the trim, score the bled page against the real bleed.
+
+The contract is medic's fill signature, fill(page, trim, bleed_px) -> bled page. `page` is an
+(H, W, 3) uint8 array holding the trim content only, `trim` is a TrimBox inside it, and the result
+is (th + 2b, tw + 2b, 3) with the trim bit-identical at offset (b, b). Every call runs inside
+`sealed()`, which makes the label store refuse to open. That is a tripwire for in-process
+fillers, not a sandbox; `SubprocessFiller` runs a filler in its own process and hands it files.
+
+A page is scored on three things, per edge strip (top and bottom strips own the corners, so the
+four strips partition the ring): the trim is untouched, NO_INK edges stay paper, and the error
+inside the real bleed ring on FULL edges (AMBIGUOUS reported apart, STOP counted only). The
+fourth, intervals over whole families paired against the incumbent on the same pages, is
+`summarise`. `run` writes one row per (page, method) and resumes; `score` is the one registered
+pass on the hold-out.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+import shlex
+import subprocess
+import tempfile
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+
+from . import registration as REG
+from . import splits as S
+from .baselines.classical import INCUMBENT, PAGE_FILLERS
+from .colour import de2000, srgb_to_lab
+from .config import private_dir
+from .content import label_content_class
+from .geometry import EDGES, Geometry, TrimBox, canvas_masks
+from .harness import metrics as M
+from .harness import stats
+from .harness.learned import sealed
+from .privacy import K_ANON_FAMILIES, validate_export, write_export
+from .store import InputStore, LabelStore, band
+
+# Trim context beside each strip. The seam pairs read 1 px, prepare() keeps 8, and the content
+# class reads a 64 px known band, so the window carries 64 and the metrics are unchanged by it.
+CONTEXT_PX = 64
+SCORED_CLASSES = {"FULL": "FULL", "AMBIGUOUS": None, "NO_INK": None}   # label class -> metrics edge class
+INK_DE = 2.0           # a ring pixel is ink when it is more than 2 dE00 from paper
+_PAPER_LAB = srgb_to_lab(np.array(M.PAPER, np.float64))
+HARD_FAIL = ("trim", "contract", "error")
+
+FIELDS = ["page_key", "family", "split", "method", "status", "fail", "fail_reason", "trim_violations",
+          "n_full", "n_ambiguous", "n_no_ink", "n_stop", "n_unscored",
+          "full_px", "mae", "delta_e", "ssim", "seam_step", "a6_fail",
+          "ambiguous_px", "ambiguous_mae",
+          "no_ink_px", "no_ink_false_ink", "no_ink_blob_px", "no_ink_accept",
+          "severe", "elapsed_ms"]
+_INT = {"fail", "trim_violations", "n_full", "n_ambiguous", "n_no_ink", "n_stop", "n_unscored", "full_px",
+        "a6_fail", "ambiguous_px", "no_ink_px", "no_ink_blob_px", "no_ink_accept", "severe"}
+_FLOAT = {"mae", "delta_e", "ssim", "seam_step", "ambiguous_mae", "no_ink_false_ink", "elapsed_ms"}
+
+
+class Filler(Protocol):
+    def __call__(self, page: np.ndarray, trim: TrimBox, bleed_px: int) -> np.ndarray: ...
+
+
+class ContractViolation(ValueError):
+    """The filler returned something that is not a bled page of the right shape."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+def check_output(page: np.ndarray, trim: TrimBox, bleed_px: int, out) -> int:
+    """Raise on a wrong type, shape or dtype; return how many trim pixels the filler changed."""
+    b = bleed_px
+    want = (trim.height + 2 * b, trim.width + 2 * b, page.shape[2])
+    if not isinstance(out, np.ndarray) or out.shape != want:
+        raise ContractViolation("shape", f"expected {want}, got {getattr(out, 'shape', type(out).__name__)}")
+    if out.dtype != np.uint8:
+        raise ContractViolation("dtype", f"expected uint8, got {out.dtype}")
+    inner = out[b:b + trim.height, b:b + trim.width]
+    return int(np.count_nonzero((inner != trim.crop(page)).any(-1)))
+
+
+# --- fillers -------------------------------------------------------------------------------------
+def split_command(command: str) -> list[str]:
+    """Split a command line. On Windows keep backslashes and drop the surrounding quotes."""
+    if os.name == "nt":
+        return [t[1:-1] if len(t) > 1 and t[0] == t[-1] == '"' else t for t in shlex.split(command, posix=False)]
+    return shlex.split(command)
+
+
+class SubprocessFiller:
+    """A filler in its own process. `command <dir>` reads dir/page.png and dir/args.json
+    ({"trim": [x0, y0, x1, y1], "bleed_px": b}) and writes dir/out.png. Nothing of bleedBENCH
+    runs in that process, and it inherits BLEEDBENCH_INFERENCE=1 from sealed()."""
+
+    def __init__(self, command: str | list[str], timeout_s: float = 600):
+        self.command = split_command(command) if isinstance(command, str) else [str(c) for c in command]
+        self.timeout_s = timeout_s
+
+    def __call__(self, page: np.ndarray, trim: TrimBox, bleed_px: int) -> np.ndarray:
+        with tempfile.TemporaryDirectory(prefix="bleedbench-fill-") as tmp:
+            d = Path(tmp)
+            Image.fromarray(np.ascontiguousarray(page, np.uint8)).save(d / "page.png")
+            args = {"trim": [trim.x0, trim.y0, trim.x1, trim.y1], "bleed_px": int(bleed_px)}
+            (d / "args.json").write_text(json.dumps(args), encoding="utf-8")
+            subprocess.run([*self.command, str(d)], check=True, timeout=self.timeout_s)
+            if not (d / "out.png").exists():
+                raise ContractViolation("missing", "the filler wrote no out.png")
+            with Image.open(d / "out.png") as im:
+                return np.asarray(im.convert("RGB")).copy()
+
+
+def filler(spec: str) -> tuple[str, Filler]:
+    """`name` for a classical filler, or `name=command` for a filler run out of process."""
+    name, eq, command = spec.partition("=")
+    name = name.strip()
+    REG.check_name(name)
+    if eq:
+        return name, SubprocessFiller(command.strip())
+    if name not in PAGE_FILLERS:
+        raise ValueError(f"unknown filler {name!r}; classical: {sorted(PAGE_FILLERS)}; external: name=command")
+    return name, PAGE_FILLERS[name]
+
+
+# --- one page --------------------------------------------------------------------------------------
+@dataclass
+class Strip:
+    edge: str
+    label_class: str
+    win: tuple[slice, slice]       # canvas window: the strip plus CONTEXT_PX
+    unknown: np.ndarray            # in the window
+    ctx: M.GTContext
+    paper: np.ndarray | None = None   # NO_INK only: scored pixels where the real bleed is paper
+
+
+@dataclass
+class Page:
+    key: str
+    inp: np.ndarray                # canvas, zero outside the trim
+    gt: np.ndarray                 # canvas with the real ring
+    B: int
+    b: int
+    W: int
+    H: int
+    strips: list[Strip]
+    counts: dict[str, int]
+
+    @property
+    def trim(self) -> np.ndarray:
+        return self.inp[self.B:self.B + self.H, self.B:self.B + self.W]
+
+
+def _region(edge: str, shape: tuple[int, int], B: int, W: int, H: int) -> tuple[slice, slice]:
+    """The part of the canvas a strip owns. Top and bottom take the corner squares."""
+    rows, cols = shape
+    return {"top": (slice(0, B), slice(0, cols)),
+            "bottom": (slice(B + H, rows), slice(0, cols)),
+            "left": (slice(B, B + H), slice(0, B)),
+            "right": (slice(B, B + H), slice(B + W, cols))}[edge]
+
+
+def load_page(key: str, inputs: InputStore, labels: LabelStore) -> Page:
+    """Read one page and do the GT-only work once: strip windows, content class, metric context."""
+    inp, meta = inputs.get(key)
+    W, H, B = meta["W"], meta["H"], meta["B"]
+    b, a = band(meta)
+    gt = labels.gt(key)
+    lab = labels.labels(key)
+    padded = labels.padded(key, gt.shape[:2])
+    unknown, scored = canvas_masks(W, H, Geometry(dpi=meta["dpi"], b=b, a=a), sides=lab["scored_px"])
+    scored &= ~padded
+    counts = dict.fromkeys(("n_full", "n_ambiguous", "n_no_ink", "n_stop", "n_unscored"), 0)
+    strips = []
+    for e in lab["edges"]:
+        region = _region(e["edge"], gt.shape[:2], B, W, H)
+        mask = np.zeros_like(scored)
+        mask[region] = scored[region]
+        if e["invalid"] or not mask.any():
+            counts["n_unscored"] += 1
+            continue
+        if e["class"] not in SCORED_CLASSES:
+            counts["n_stop"] += 1            # no ground truth for a bleed the art never had
+            continue
+        counts["n_" + e["class"].lower()] += 1
+        ys, xs = np.nonzero(mask)
+        win = (slice(max(0, ys.min() - CONTEXT_PX), ys.max() + 1 + CONTEXT_PX),
+               slice(max(0, xs.min() - CONTEXT_PX), xs.max() + 1 + CONTEXT_PX))
+        g, unk, sc = gt[win], unknown[win], mask[win]
+        ctx = M.prepare(g, unk, sc, label_content_class(g, unk, sc), SCORED_CLASSES[e["class"]])
+        paper = sc & ~M.dilate(_ink(g), 1) if e["class"] == "NO_INK" else None
+        strips.append(Strip(e["edge"], e["class"], win, unk, ctx, paper))
+    strips.sort(key=lambda s: EDGES.index(s.edge))
+    return Page(key, inp, gt, B, b, W, H, strips, counts)
+
+
+def _ink(rgb: np.ndarray) -> np.ndarray:
+    return de2000(srgb_to_lab(rgb), np.broadcast_to(_PAPER_LAB, rgb.shape)) > INK_DE
+
+
+def _false_ink(raw_win: np.ndarray, paper: np.ndarray) -> tuple[int, int]:
+    """(ink pixels, largest 8-connected blob) the filler put where the real bleed is paper."""
+    ink = np.zeros_like(paper)
+    ink[paper] = _ink(raw_win[paper])
+    if not ink.any():
+        return 0, 0
+    lbl, _ = ndimage.label(ink, structure=np.ones((3, 3)))
+    return int(ink.sum()), int(np.bincount(lbl.ravel())[1:].max())
+
+
+def _weighted(items: list[tuple[float, int]]) -> float | None:
+    n = sum(w for _, w in items)
+    return None if n == 0 else round(sum(v * w for v, w in items) / n, 6)
+
+
+def score_output(page: Page, out: np.ndarray) -> dict:
+    """Ring metrics of a bled page that already passed `check_output`.
+
+    The filler returns b px; the canvas band is B = b + a. The apron beyond the output is taken
+    from GT, so SSIM windows at the outer edge of the ring see neutral context, not black.
+    """
+    raw = page.gt.copy()
+    o = page.B - page.b
+    raw[o:o + out.shape[0], o:o + out.shape[1]] = out
+    by_cls: dict[str, list[tuple[Strip, dict]]] = defaultdict(list)
+    for s in page.strips:
+        by_cls[s.label_class].append((s, M.score(raw[s.win], page.inp[s.win], s.unknown, s.ctx)))
+    full, amb, paper = by_cls["FULL"], by_cls["AMBIGUOUS"], by_cls["NO_INK"]
+    r: dict = {"full_px": sum(s.ctx.nU for s, _ in full)}
+    for k in ("mae", "delta_e", "ssim"):
+        r[k] = _weighted([(m[k], s.ctx.nU) for s, m in full])
+    r["seam_step"] = _weighted([(m["seam_step"], s.ctx.p_idx.size) for s, m in full if m["seam_step"] is not None])
+    a6 = [set(m["abs_fail_reason"].split("+")) - {"", "trim"} for _, m in full]
+    r["a6_fail"] = int(any(a6)) if full else None
+    r["ambiguous_px"] = sum(s.ctx.nU for s, _ in amb)
+    r["ambiguous_mae"] = _weighted([(m["mae"], s.ctx.nU) for s, m in amb])
+    # Paper edges stay paper: ink the filler adds where the real bleed is paper (1 px clear of
+    # the real bleed's own ink, so anti-aliasing is not a failure). The real bleed passes by
+    # construction; on live pages a NO_INK edge can still carry a small inked feature, and the
+    # top and bottom strips own corners next to FULL sides.
+    false = [(_false_ink(raw[s.win], s.paper), int(s.paper.sum())) for s, _ in paper]
+    r["no_ink_px"] = sum(n for _, n in false)
+    r["no_ink_false_ink"] = (round(sum(c for (c, _), _ in false) / r["no_ink_px"], 6)
+                             if r["no_ink_px"] else None)
+    r["no_ink_blob_px"] = max((blob for (_, blob), _ in false), default=None)
+    r["no_ink_accept"] = None if not paper else int(r["no_ink_blob_px"] == 0)
+    return r
+
+
+def judge_one(page: Page, fn: Filler) -> dict:
+    """Call a filler on one page under the seal, check the contract, score the ring."""
+    t0 = time.perf_counter()
+    trim = page.trim.copy()
+    box = TrimBox.of(trim)
+    try:
+        with sealed():
+            out = fn(trim.copy(), box, page.b)
+        changed = check_output(trim, box, page.b, out)
+    except ContractViolation as e:
+        return {"status": "contract", "fail": 1, "fail_reason": f"contract:{e.kind}", **page.counts,
+                "elapsed_ms": _ms(t0)}
+    except Exception as e:          # a filler that raises fails the page; the run goes on
+        return {"status": "error", "fail": 1, "fail_reason": f"error:{type(e).__name__}", **page.counts,
+                "elapsed_ms": _ms(t0)}
+    elapsed = _ms(t0)
+    r = score_output(page, out)
+    reasons = (["trim"] if changed else []) + (["no_ink_ink"] if r["no_ink_accept"] == 0 else [])
+    return {"status": "ok", "fail": int(bool(reasons)), "fail_reason": "+".join(reasons),
+            "trim_violations": changed, **page.counts, **r, "elapsed_ms": elapsed}
+
+
+def _ms(t0: float) -> float:
+    return round((time.perf_counter() - t0) * 1000, 1)
+
+
+# --- a run -----------------------------------------------------------------------------------------
+def _typed(row: dict) -> dict:
+    out = {}
+    for k in FIELDS:
+        v = row.get(k)
+        if v in (None, ""):
+            out[k] = None
+        elif k in _INT:
+            out[k] = int(float(v))
+        elif k in _FLOAT:
+            out[k] = float(v)
+        else:
+            out[k] = v
+    return out
+
+
+def read_rows(path: Path) -> list[dict]:
+    """Complete rows of a run CSV, typed. A hard kill can leave a torn last line; it is dropped
+    and its (page, method) is redone on resume."""
+    if not path.exists():
+        return []
+    text = path.read_text(encoding="utf-8")
+    if not text.endswith("\n"):
+        text = text[:text.rfind("\n") + 1]
+    rows = [r for r in csv.DictReader(text.splitlines()) if None not in r.values() and None not in r]
+    return [_typed(r) for r in rows]
+
+
+def _write_rows(path: Path, rows: list[dict]) -> None:
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, FIELDS)
+        w.writeheader()
+        w.writerows(rows)
+    os.replace(tmp, path)
+
+
+def run(run_id: str, page_keys: list[str], fillers: dict[str, Filler], split: dict[str, dict], *,
+        inputs: InputStore | None = None, labels: LabelStore | None = None, root: Path | None = None,
+        incumbent: str = INCUMBENT) -> list[dict]:
+    """Score every filler, and the incumbent, on every page. Rows go to <root>/pages.csv, one
+    page at a time; a second call with the same root does only the missing (page, method) pairs."""
+    root = Path(root) if root is not None else private_dir("runs", run_id)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "pages.csv"
+    methods: dict[str, Filler] = {incumbent: PAGE_FILLERS[incumbent]}
+    methods.update({k: v for k, v in fillers.items() if k != incumbent})
+    rows = read_rows(path)
+    _write_rows(path, rows)                   # drops a torn tail before appending
+    done = {(r["page_key"], r["method"]): r for r in rows}
+    inputs = inputs or InputStore()
+    labels = labels or LabelStore()          # opened before any filler runs under the seal
+    with open(path, "a", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, FIELDS)
+        for key in page_keys:
+            todo = [m for m in methods if (key, m) not in done]
+            if not todo:
+                continue
+            page = load_page(key, inputs, labels)
+            inc = done.get((key, incumbent))
+            block = []
+            for name in todo:
+                row = {"page_key": key, "family": split[key]["family"], "split": split[key]["split"],
+                       "method": name, **judge_one(page, methods[name])}
+                if name == incumbent:
+                    inc = row
+                block.append(row)
+            for row in block:
+                if row.get("mae") is not None and inc and inc.get("mae") is not None:
+                    row["severe"] = M.severe(row["mae"], inc["mae"])
+                w.writerow(row)
+                done[(key, row["method"])] = row
+            fh.flush()
+    return read_rows(path)
+
+
+# --- summary ---------------------------------------------------------------------------------------
+def _cell(values, families, seed: int, n_boot: int) -> dict:
+    if len(set(families)) < K_ANON_FAMILIES:
+        return {"suppressed": True}
+    c = stats.cluster_bootstrap(np.asarray(values, float), np.asarray(families), n_boot, seed)
+    return {**c, "n_pages": len(values)}
+
+
+def _events(rows: list[dict], flag) -> dict:
+    fams = {r["family"] for r in rows}
+    if len(fams) < K_ANON_FAMILIES:
+        return {"suppressed": True}
+    hit = [r for r in rows if flag(r)]
+    hit_fams = {r["family"] for r in hit}
+    return {"n_pages": len(rows), "events": len(hit), "rate": len(hit) / len(rows),
+            "families_with_event": len(hit_fams), "n_families": len(fams),
+            "cp_upper_families": stats.cp_upper(len(hit_fams), len(fams))}
+
+
+def paired(rows: list[dict], method: str, incumbent: str, metric: str = "mae", direction: str = "lower",
+           level: float = 0.95, seed: int = 0, n_boot: int = 2000) -> dict | None:
+    """Method minus incumbent on the pages where both have the metric, families resampled with the
+    seed the method's own cell uses. `bound` is the one-sided `level` bound on the side the rule
+    needs: the upper bound when lower is better. Not suppressed: the caller decides."""
+    by = {(r["page_key"], r["method"]): r for r in rows}
+    pairs = [(by[(k, method)], by[(k, incumbent)]) for k, m in by if m == method and (k, incumbent) in by]
+    pairs = [(a, b) for a, b in pairs if a[metric] is not None and b[metric] is not None]
+    if not pairs:
+        return None
+    d = np.array([a[metric] - b[metric] for a, b in pairs])
+    fam = np.array([a["family"] for a, _ in pairs])
+    mean, bs, k = stats.cluster_bootstrap_means(d, fam, n_boot, seed)
+    side = "upper" if direction == "lower" else "lower"
+    bound = float(np.percentile(bs, 100 * level if side == "upper" else 100 * (1 - level)))
+    per_fam = [d[fam == f].mean() for f in np.unique(fam)]
+    lo, hi = np.percentile(bs, [2.5, 97.5])
+    return {"mean": mean, "ci95": [float(lo), float(hi)], "bound": bound, "bound_side": side, "level": level,
+            "sd_family": float(np.std(per_fam, ddof=1)) if k > 1 else None,
+            "n_pages": len(d), "n_families": k, "few_cluster": bool(k < stats.FEW_CLUSTERS)}
+
+
+def summarise(rows: list[dict], incumbent: str = INCUMBENT, seed: int = 0, n_boot: int = 2000) -> dict:
+    """Exportable summary of a run: per method, cells over families (suppressed under K)."""
+    out = {"protocol": "bleedbench-v3-judge", "incumbent": incumbent, "seed": seed, "n_boot": n_boot,
+           "unit": "page", "resampled": "family", "methods": {}}
+    by_method: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        by_method[r["method"]].append(r)
+    for name, rs in sorted(by_method.items()):
+        k = len({r["family"] for r in rs})
+        m = {"pages": {"n": len(rs), "n_families": k} if k >= K_ANON_FAMILIES else {"suppressed": True},
+             "hard_fail":_events(rs, lambda r: r["status"] != "ok" or (r["trim_violations"] or 0) > 0),
+             "trim_fail": _events([r for r in rs if r["status"] == "ok"], lambda r: r["trim_violations"] > 0)}
+        for k in ("mae", "delta_e", "ssim", "seam_step", "ambiguous_mae", "no_ink_false_ink"):
+            have = [r for r in rs if r[k] is not None]
+            m[k] = _cell([r[k] for r in have], [r["family"] for r in have], seed, n_boot)
+        have = [r for r in rs if r["no_ink_accept"] is not None]
+        m["no_ink_accept"] = _cell([r["no_ink_accept"] for r in have], [r["family"] for r in have], seed, n_boot)
+        m["a6_fail"] = _events([r for r in rs if r["a6_fail"] is not None], lambda r: r["a6_fail"] == 1)
+        m["severe"] = _events([r for r in rs if r["severe"] is not None], lambda r: r["severe"] == 1)
+        if name != incumbent:
+            p = paired(rows, name, incumbent, seed=seed, n_boot=n_boot)
+            m["delta_mae"] = p if p and p["n_families"] >= K_ANON_FAMILIES else {"suppressed": True}
+        out["methods"][name] = m
+    validate_export(out)
+    return out
+
+
+# --- passes ----------------------------------------------------------------------------------------
+def dev(run_id: str, fillers: dict[str, Filler], *, limit: int | None = None, **kw) -> dict:
+    """An unregistered run on the dev split. The hold-out is only scored through a registration."""
+    split = S.load()
+    keys = sorted(k for k, r in split.items() if r["split"] != S.HOLDOUT)[:limit]
+    root = private_dir("runs", run_id)
+    rows = run(run_id, keys, fillers, split, root=root, **kw)
+    s = summarise(rows, kw.get("incumbent", INCUMBENT))
+    write_export(s, root / "summary.json")
+    return s
+
+
+def verdict(rows: list[dict], method: str, reg: dict) -> dict:
+    """The frozen pass rule on one method: the one-sided bound of the paired difference is on the
+    right side of zero, and (when the rule asks) no page failed the trim or the contract. The
+    paired cell it used is returned beside it, suppressed under K families."""
+    rule = reg["pass_rule"]
+    p = paired(rows, method, reg["incumbent"], rule["metric"], rule["direction"], rule["level"],
+               reg["seed"], reg["n_boot"])
+    bound_ok = p is not None and (p["bound"] < 0 if rule["direction"] == "lower" else p["bound"] > 0)
+    hard = [r for r in rows if r["method"] == method
+            and (r["status"] != "ok" or (r["trim_violations"] or 0) > 0)]
+    hard_ok = not hard or not rule.get("require_no_hard_fail", True)
+    why = [] if bound_ok else ["paired_bound"]
+    why += [] if hard_ok else ["hard_fail"]
+    cell = p if p is not None and p["n_families"] >= K_ANON_FAMILIES else {"suppressed": True}
+    return {"pass": bound_ok and hard_ok, "reason": "+".join(why) or "met", f"paired_{rule['metric']}": cell}
+
+
+class PreflightFailed(RuntimeError):
+    pass
+
+
+def preflight(fillers: dict[str, Filler], split: dict[str, dict], holdout: str, inputs: InputStore,
+              labels: LabelStore) -> None:
+    """Run every filler on one dev page before the hold-out pass. A filler that cannot produce a
+    bled page (a mistyped command, a crash) would otherwise fail every hold-out page and spend
+    the registration."""
+    key = min((k for k, r in split.items() if r["split"] != holdout), default=None)
+    if key is None:
+        return
+    page = load_page(key, inputs, labels)
+    for name, fn in fillers.items():
+        r = judge_one(page, fn)
+        if r["status"] != "ok":
+            raise PreflightFailed(f"{name} failed on a dev page ({r['fail_reason']}); the hold-out was not touched")
+
+
+def score(registration_id: str, fillers: dict[str, Filler], *, inputs: InputStore | None = None,
+          labels: LabelStore | None = None, root: Path | None = None, reg_root: Path | None = None,
+          check_first: bool = True) -> dict:
+    """The one scoring pass of a registration on its hold-out.
+
+    Refuses a tampered registration, a corpus or split that moved since it was frozen, a filler set
+    that is not the registered one, a filler that fails a dev page first, and a registration that
+    already has a result. A crashed pass resumes from its pages.csv; the result is written last,
+    in one step.
+    """
+    reg = REG.load(registration_id, reg_root)
+    REG.check_state(reg)
+    if set(fillers) != set(reg["methods"]):
+        raise REG.RegistrationError(f"registered methods {reg['methods']}, given {sorted(fillers)}")
+    root = Path(root) if root is not None else private_dir("runs", registration_id)
+    result_path = root / "result.json"
+    if result_path.exists():
+        raise REG.AlreadyScored(f"{registration_id} already has a result; a new pass needs a new registration")
+    split = S.load()
+    inputs = inputs or InputStore()
+    labels = labels or LabelStore()
+    if check_first and not (root / "pages.csv").exists():
+        preflight(fillers, split, reg["holdout"], inputs, labels)
+    keys = sorted(k for k, r in split.items() if r["split"] == reg["holdout"])
+    rows = run(registration_id, keys, fillers, split, inputs=inputs, labels=labels, root=root,
+               incumbent=reg["incumbent"])
+    result = {"registration_id": registration_id, "manifest_sha256": reg["manifest_sha256"],
+              "splits_sha256": reg["splits_sha256"], "holdout": reg["holdout"],
+              "test": "one_sided_family_bootstrap",
+              "verdict": {m: verdict(rows, m, reg) for m in reg["methods"]},
+              "summary": summarise(rows, reg["incumbent"], reg["seed"], reg["n_boot"])}
+    validate_export(result)
+    tmp = result_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, result_path)
+    return result

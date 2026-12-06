@@ -1,9 +1,12 @@
-"""Classical baselines BL0–BL7 (SPEC §9.1). Contract: known pixels are never changed.
+"""Classical baselines BL0–BL7 and the incumbent. Contract: known pixels are never changed.
 
 Every fill works on a base-orientation tile (unknown band on top; corner tiles have the L at
 top-left) or on any array whose known region is the axis-aligned rectangle bounding ~unknown.
 Corner L's are filled in two passes: the top band over known columns, then (transposed) the
 left band over every row.
+
+`page_filler` turns a band fill into a whole-page filler for the judge. `edge_repeat` is the
+incumbent that runs beside every method.
 """
 from __future__ import annotations
 
@@ -133,3 +136,48 @@ CLASSICAL = {
     "ns": ns,
     "linear_extrapolation": linear_extrapolation,
 }
+
+
+# --- page fillers (the judge's contract) -------------------------------------------------------
+INCUMBENT = "edge_repeat"
+
+
+def page_filler(kind: str):
+    """A filler with the judge's contract, fill(page, trim, bleed_px) -> bled page, from a band fill.
+
+    Four passes, each a plain band: top and bottom over the trim columns, then left and right over
+    every row. The side passes read the filled top and bottom bands, so each method extends its
+    own corners rather than sharing one corner rule. A band fill reads at most b + K_ROWS known
+    rows (the directional fills) or 16 (the inpaint crop margin), so each pass is cut to that
+    depth; the result is the same as filling against the whole page.
+    """
+    band = CLASSICAL[kind]
+
+    def fill(page: np.ndarray, trim, bleed_px: int) -> np.ndarray:
+        src = np.asarray(page[trim.y0:trim.y1, trim.x0:trim.x1], np.uint8)
+        th, tw = src.shape[:2]
+        b = int(bleed_px)
+        out = np.zeros((th + 2 * b, tw + 2 * b, src.shape[2]), np.uint8)
+        out[b:b + th, b:b + tw] = src
+        if b == 0:
+            return out
+        dy, dx = (min(n, b + K_ROWS + 16) for n in (th, tw))
+        H, W = out.shape[:2]
+        passes = (   # (rows, cols) of the pass, then the unknown rows/cols inside it
+            ((slice(0, b + dy), slice(b, b + tw)), (slice(0, b), slice(None))),             # top
+            ((slice(b + th - dy, H), slice(b, b + tw)), (slice(dy, None), slice(None))),    # bottom
+            ((slice(None), slice(0, b + dx)), (slice(None), slice(0, b))),                  # left
+            ((slice(None), slice(b + tw - dx, W)), (slice(None), slice(dx, None))),         # right
+        )
+        for view, hole in passes:
+            tile = np.ascontiguousarray(out[view])
+            unknown = np.zeros(tile.shape[:2], bool)
+            unknown[hole] = True
+            out[view] = band(tile, unknown)
+        return out
+
+    fill.__name__ = kind
+    return fill
+
+
+PAGE_FILLERS = {k: page_filler(k) for k in CLASSICAL}

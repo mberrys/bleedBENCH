@@ -18,6 +18,32 @@ CORNERS = ("tl", "tr", "br", "bl")
 
 
 @dataclass(frozen=True)
+class TrimBox:
+    """Half-open pixel rectangle (x0, y0, x1, y1) of the trim inside a page array."""
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+    @classmethod
+    def of(cls, page: np.ndarray) -> "TrimBox":
+        """The whole array is the trim."""
+        h, w = page.shape[:2]
+        return cls(0, 0, w, h)
+
+    @property
+    def width(self) -> int:
+        return self.x1 - self.x0
+
+    @property
+    def height(self) -> int:
+        return self.y1 - self.y0
+
+    def crop(self, page: np.ndarray) -> np.ndarray:
+        return page[self.y0:self.y1, self.x0:self.x1]
+
+
+@dataclass(frozen=True)
 class Geometry:
     dpi: int = 300
     b: int = 38            # requested ring (the bleed)
