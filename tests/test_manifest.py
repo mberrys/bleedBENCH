@@ -159,7 +159,7 @@ def _derivable(s: dict) -> list[str]:
 
     for t, total in (("files", files["total"]), ("gt", pages["total"]), ("elig", pages["total"])):
         equal([(t, k) for k in tables[t]], [], total)
-    if usable in tables["elig"] and "usable" in tables["elig"]:
+    if "usable" in tables["elig"]:
         u = [usable]
         equal([("split", k) for k in splits], u)
         equal([("cls", k) for k in tables["cls"]], u * 4)
@@ -237,3 +237,14 @@ def test_rows_carry_per_edge_invalid_reasons_and_the_inferred_trim(state, monkey
     pages[1]["trim_in"] = [8.75, 11.25]                                  # the media, no TrimBox
     assert M.rows()[1]["pages"][0]["trim_in"] == [8.5, 11.0]
     assert M.rows()[0]["pages"][0]["trim_in"] == [8.5, 11.0]             # a real TrimBox is kept
+
+
+def test_the_derivability_check_uses_the_split_and_edge_totals():
+    c = lambda n: {"n": n, "n_families": 5}
+    hidden = {"suppressed": True}
+    s = {"files": {"total": 10, "by_review": {"include": c(10)}},
+         "pages": {"total": 10, "by_gt_source": {"real_bleedbox": c(10)},
+                   "by_eligibility": {"usable": c(10)}},
+         "edges_usable": {"FULL": c(20), "STOP": c(19), "AMBIGUOUS": hidden},
+         "splits": {"dev": c(4), "test": hidden}}
+    assert sorted(_derivable(s)) == ["cls.AMBIGUOUS", "split.test"]      # 40 - 20 - 19; 10 - 4
