@@ -6,7 +6,8 @@
   manifest build|check            families, labels, splits and manifest; or check the manifest is current
   power --effect E --sd S         families needed for an effect, and what the hold-out can detect
   register --method M ...         freeze a pre-registration for one pass on the hold-out
-  score --registration R | --dev RUN   run fillers (NAME, or NAME=COMMAND for an external filler)
+  score --registration R | --dev RUN   run fillers (NAME, or NAME=COMMAND for an external filler;
+                                       --pin NAME=PATH for the code and weights it loads itself)
 """
 from __future__ import annotations
 
@@ -82,12 +83,19 @@ def _register(args) -> None:
 
 def _score(args) -> int:
     from . import judge
-    pairs = [judge.filler(s) for s in args.filler]
-    names = [n for n, _ in pairs]
+    pins: dict[str, list[str]] = {}
+    for spec in args.pin or []:
+        name, eq, path = spec.partition("=")
+        if not eq or not path.strip():
+            raise ValueError(f"--pin {spec!r}: expected NAME=PATH")
+        pins.setdefault(name.strip(), []).append(path.strip())
+    names = [s.partition("=")[0].strip() for s in args.filler]
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:
         raise ValueError(f"filler names given more than once: {twice}")
-    fillers = dict(pairs)
+    if set(pins) - set(names):
+        raise ValueError(f"--pin names no filler: {sorted(set(pins) - set(names))}")
+    fillers = dict(judge.filler(s, pins.get(n, ())) for s, n in zip(args.filler, names))
     if args.registration:
         res = judge.score(args.registration, fillers)
         for m, v in res["verdict"].items():
@@ -146,6 +154,9 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--registration")
     g.add_argument("--dev", metavar="RUN_ID")
     sp.add_argument("--filler", action="append", required=True, help="NAME or NAME=COMMAND")
+    sp.add_argument("--pin", action="append", metavar="NAME=PATH",
+                    help="a file or folder an external filler loads on its own (code, weights, config); "
+                         "its content becomes part of the filler's identity")
     sp.add_argument("--limit", type=int, help="dev run only: first N pages")
     sp.set_defaults(fn=_score)
     args = ap.parse_args(argv)

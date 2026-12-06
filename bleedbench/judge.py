@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import inspect
 import json
 import os
 import shlex
@@ -104,21 +105,23 @@ class SubprocessFiller:
     runs in that process, and it inherits BLEEDBENCH_INFERENCE=1 from sealed(). It is not a
     sandbox: the command has the judge's filesystem permissions."""
 
-    def __init__(self, command: str | list[str], timeout_s: float = 600):
+    def __init__(self, command: str | list[str], timeout_s: float = 600, pins: list[str | Path] = ()):
         self.command = split_command(command) if isinstance(command, str) else [str(c) for c in command]
         self.timeout_s = timeout_s
+        self.pins = [Path(p) for p in pins]
 
     def identity(self) -> str:
-        """The command and the content of every file it names (the program found on PATH), so a
-        script replaced at the same path is another filler. Files the program opens on its own
-        (imports, weights) are not covered."""
+        """The command, the content of every file it names (the program found on PATH), and every
+        pinned file or folder, so a script or a model replaced at the same path is another
+        filler. What the program loads on its own and nobody pinned (imports, weights) is not
+        seen: pin it."""
         h = hashlib.sha256()
         for i, tok in enumerate(self.command):
             p = Path((shutil.which(tok) if i == 0 else None) or tok)
             h.update(tok.encode("utf-8") + b"|")
             if p.is_file():
-                h.update(hashlib.sha256(p.read_bytes()).digest())
-        return "command:" + h.hexdigest()
+                h.update(_file_sha(p))
+        return "command:" + h.hexdigest() + _pins_sha(self.pins)
 
     def __call__(self, page: np.ndarray, trim: TrimBox, bleed_px: int) -> np.ndarray:
         with tempfile.TemporaryDirectory(prefix="bleedbench-fill-") as tmp:
@@ -133,27 +136,69 @@ class SubprocessFiller:
                 return np.asarray(im.convert("RGB")).copy()
 
 
-def filler(spec: str) -> tuple[str, Filler]:
-    """`name` for a classical filler, or `name=command` for a filler run out of process."""
+def filler(spec: str, pins: list[str | Path] = ()) -> tuple[str, Filler]:
+    """`name` for a classical filler, or `name=command` for a filler run out of process, with
+    the files or folders it loads on its own (`pins`) bound into its identity."""
     name, eq, command = spec.partition("=")
     name = name.strip()
     REG.check_name(name)
     if eq:
         if name in PAGE_FILLERS:        # the built-in would be scored in its place
             raise ValueError(f"{name!r} is a classical filler; give the external filler another name")
-        return name, SubprocessFiller(command.strip())
+        return name, SubprocessFiller(command.strip(), pins=pins)
+    if pins:
+        raise ValueError(f"{name!r} is a classical filler; pins are for external fillers")
     if name not in PAGE_FILLERS:
         raise ValueError(f"unknown filler {name!r}; classical: {sorted(PAGE_FILLERS)}; external: name=command")
     return name, PAGE_FILLERS[name]
 
 
+def _file_sha(p: Path) -> bytes:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.digest()
+
+
+def _pins_sha(pins) -> str:
+    """'' with no pins; else ':pins:' and a digest over each pinned file, or every file under a
+    pinned folder by its relative name. A missing pin is an error, not an empty digest."""
+    if not pins:
+        return ""
+    h = hashlib.sha256()
+    for pin in pins:
+        pin = Path(pin)
+        if not pin.exists():
+            raise FileNotFoundError(f"pinned path {pin} does not exist")
+        files = [pin] if pin.is_file() else sorted(p for p in pin.rglob("*") if p.is_file())
+        h.update(f"{pin.name}|".encode("utf-8"))
+        for p in files:
+            h.update(p.relative_to(pin).as_posix().encode("utf-8") + b"|" if p != pin else b"|")
+            h.update(_file_sha(p))
+    return ":pins:" + h.hexdigest()
+
+
+def _source_sha(fn) -> str:
+    """A digest of the source file that defines a Python filler (through partials and wrappers)."""
+    target = inspect.unwrap(getattr(fn, "func", fn))
+    try:
+        src = inspect.getsourcefile(target if inspect.isroutine(target) else type(target))
+    except TypeError:
+        src = None
+    return _file_sha(Path(src)).hex()[:16] if src and Path(src).is_file() else "nosource"
+
+
 def identity(name: str, fn: Filler) -> str:
-    """What a run records for each method, so it never resumes rows from another implementation."""
+    """What a run records for each method, so it never resumes rows from another implementation:
+    an external filler by its command, the files it names and its pins; a Python filler by its
+    name and the source file that defines it, and its `pins` attribute if it has one. Code it
+    imports from elsewhere is only seen when pinned."""
     if isinstance(fn, SubprocessFiller):
         return fn.identity()
-    if PAGE_FILLERS.get(name) is fn:
-        return f"classical:{name}"
-    return f"python:{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', type(fn).__qualname__)}"
+    kind = f"classical:{name}" if PAGE_FILLERS.get(name) is fn else \
+        f"python:{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', type(fn).__qualname__)}"
+    return f"{kind}:{_source_sha(fn)}" + _pins_sha(getattr(fn, "pins", ()))
 
 
 class StaleRun(RuntimeError):

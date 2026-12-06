@@ -35,6 +35,14 @@ def test_score_rejects_a_filler_name_given_twice():
         cli.main(["score", "--dev", "x", "--filler", "cand=python a.py", "--filler", "cand=python b.py"])
 
 
+def test_a_pin_must_name_a_filler_and_a_path(tmp_path):
+    import pytest
+    with pytest.raises(ValueError, match="names no filler"):
+        cli.main(["score", "--dev", "x", "--filler", "cand=python a.py", "--pin", f"other={tmp_path}"])
+    with pytest.raises(ValueError, match="NAME=PATH"):
+        cli.main(["score", "--dev", "x", "--filler", "cand=python a.py", "--pin", "cand"])
+
+
 def test_score_dev_writes_an_exportable_summary(tmp_path, monkeypatch, capsys):
     from bleedbench import judge, store
     from test_judge import put_page

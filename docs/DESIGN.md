@@ -239,10 +239,15 @@ old splits. A dev run scores the dev split as often as you like and reports
 `sd_family` for the paired difference, which is the input to `power` and
 `register`. A run ID resumes: repeating `--dev dev1` scores only the
 (page, filler) pairs it has not scored yet, so each filler revision needs a
-new run ID. `<run>/fillers.json` records each filler (an external one by its
-command and the content of the files the command names), and the run refuses
+new run ID. `<run>/fillers.json` records each filler, and the run refuses
 to resume with another implementation, or once the split moved under it, so
-a stale run ID fails rather than reporting old rows.
+a stale run ID fails rather than reporting old rows. An external filler is
+recorded by its command, the content of the files the command names, and
+every file or folder pinned with `--pin NAME=PATH`. A Python filler is
+recorded by its name, the source file that defines it, and its `pins`
+attribute. Nothing can see code or weights a command loads on its own, so a
+filler that loads any must pin them; an unpinned change resumes as if
+nothing changed.
 
 `intake` is incremental. A file whose size and mtime match its last
 inventory record keeps its hash; `intake --rehash` hashes everything again

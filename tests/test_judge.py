@@ -248,7 +248,31 @@ def test_a_filler_is_known_by_its_command_and_the_files_it_names(tmp_path):
     assert first == judge.identity("cand", judge.SubprocessFiller([sys.executable, str(script)]))
     script.write_text(FILL_SCRIPT + "\n# revised\n", encoding="utf-8")            # same path, new script
     assert judge.identity("cand", f) != first
-    assert judge.identity("stretch", PAGE_FILLERS["stretch"]) == "classical:stretch"
+    assert judge.identity("stretch", PAGE_FILLERS["stretch"]).startswith("classical:stretch:")
+
+
+def test_pinned_weights_and_python_source_are_part_of_the_identity(tmp_path):
+    weights = tmp_path / "model"
+    (weights / "sub").mkdir(parents=True)
+    (weights / "sub" / "w.bin").write_bytes(b"\x00" * 8)
+    f = judge.SubprocessFiller([sys.executable, "-c", "pass"], pins=[weights])
+    before = judge.identity("cand", f)
+    assert ":pins:" in before and before == judge.identity("cand", f)
+    (weights / "sub" / "w.bin").write_bytes(b"\x01" * 8)                       # new weights, same paths
+    assert judge.identity("cand", f) != before
+    with pytest.raises(FileNotFoundError):
+        judge.identity("cand", judge.SubprocessFiller(["x"], pins=[tmp_path / "gone"]))
+    mod = tmp_path / "pyfill.py"
+    mod.write_text("def fill(page, trim, bleed_px):\n    return page\n", encoding="utf-8")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("pyfill", mod)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    one = judge.identity("py", m.fill)
+    mod.write_text("def fill(page, trim, bleed_px):\n    return page.copy()\n", encoding="utf-8")
+    assert judge.identity("py", m.fill) != one                                   # its source changed
+    with pytest.raises(ValueError, match="pins are for external"):
+        judge.filler("stretch", pins=[weights])
 
 
 def test_subprocess_filler_that_writes_nothing_breaks_the_contract(tmp_path):
