@@ -73,3 +73,49 @@ def test_inventory_rebuild_hashes_only_what_changed(private, monkeypatch):
     third = inventory.build(corpus)
     assert [str(p) for p in hashed] == [str(corpus / "a.pdf")]
     assert third[0]["sha256"] != first[0]["sha256"]
+
+
+def test_a_deleted_corpus_copy_does_not_block_its_replacement(private):
+    corpus = private / "corpus"
+    (corpus / "old").mkdir(parents=True)
+    (corpus / "old" / "job.pdf").write_bytes(b"%PDF-old")
+    inventory.build(corpus)
+    (corpus / "old" / "job.pdf").unlink()                       # inventoried, then deleted
+    src = private / "incoming"
+    src.mkdir()
+    (src / "job.pdf").write_bytes(b"%PDF-old")
+    assert intake.add([src / "job.pdf"], batch="old", corpus=corpus)["copied"] == 1
+    assert (corpus / "old" / "job.pdf").read_bytes() == b"%PDF-old"
+
+
+def test_a_renamed_target_that_is_taken_is_never_overwritten(private):
+    import hashlib
+    corpus = private / "corpus"
+    (corpus / "b").mkdir(parents=True)
+    new = b"%PDF-new"
+    taken = corpus / "b" / f"job-{hashlib.sha256(new).hexdigest()[:8]}.pdf"
+    (corpus / "b" / "job.pdf").write_bytes(b"%PDF-old")
+    taken.write_bytes(b"%PDF-other")                            # the hash-suffixed name, different bytes
+    src = private / "incoming"
+    src.mkdir()
+    (src / "job.pdf").write_bytes(new)
+    c = intake.add([src / "job.pdf"], batch="b", corpus=corpus)
+    assert c["copied"] == 1 and c["renamed"] == 1
+    assert taken.read_bytes() == b"%PDF-other"
+    assert sorted(p.read_bytes() for p in (corpus / "b").glob("job*.pdf")) == [b"%PDF-new", b"%PDF-old", b"%PDF-other"]
+    assert intake.add([src / "job.pdf"], batch="b", corpus=corpus)["skipped_duplicate"] == 1
+
+
+def test_rehash_sees_a_replacement_that_kept_size_and_mtime(private):
+    import os
+    corpus = private / "corpus"
+    corpus.mkdir()
+    f = corpus / "a.pdf"
+    f.write_bytes(b"%PDF-a")
+    first = inventory.build(corpus)[0]["sha256"]
+    st = f.stat()
+    f.write_bytes(b"%PDF-b")                                    # same length
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))            # and the old mtime
+    assert inventory.build(corpus)[0]["sha256"] == first        # the cache cannot tell
+    assert inventory.build(corpus, rehash=True)[0]["sha256"] == inventory.sha256_file(f) != first
+    assert not list((private / "_private").glob("*.tmp"))       # written in one step

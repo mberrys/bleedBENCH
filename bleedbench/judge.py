@@ -51,6 +51,7 @@ SCORED_CLASSES = {"FULL": "FULL", "AMBIGUOUS": None, "NO_INK": None}   # label c
 INK_DE = 2.0           # a ring pixel is ink when it is more than 2 dE00 from paper
 _PAPER_LAB = srgb_to_lab(np.array(M.PAPER, np.float64))
 HARD_FAIL = ("trim", "contract", "error")
+REGISTERED_RUNS = "registered_runs"     # _private/registered_runs/<registration_id>/, apart from dev runs
 
 FIELDS = ["page_key", "family", "split", "method", "status", "fail", "fail_reason", "trim_violations",
           "n_full", "n_ambiguous", "n_no_ink", "n_stop", "n_unscored",
@@ -123,6 +124,8 @@ def filler(spec: str) -> tuple[str, Filler]:
     name = name.strip()
     REG.check_name(name)
     if eq:
+        if name in PAGE_FILLERS:        # the built-in would be scored in its place
+            raise ValueError(f"{name!r} is a classical filler; give the external filler another name")
         return name, SubprocessFiller(command.strip())
     if name not in PAGE_FILLERS:
         raise ValueError(f"unknown filler {name!r}; classical: {sorted(PAGE_FILLERS)}; external: name=command")
@@ -467,8 +470,9 @@ def preflight(fillers: dict[str, Filler], split: dict[str, dict], holdout: str, 
     page = load_page(key, inputs, labels)
     for name, fn in fillers.items():
         r = judge_one(page, fn)
-        if r["status"] != "ok":
-            raise PreflightFailed(f"{name} failed on a dev page ({r['fail_reason']}); the hold-out was not touched")
+        if r["status"] != "ok" or (r["trim_violations"] or 0) > 0:     # a hard failure on the hold-out
+            why = r["fail_reason"] if r["status"] != "ok" else f"changed {r['trim_violations']} trim pixels"
+            raise PreflightFailed(f"{name} failed on a dev page ({why}); the hold-out was not touched")
 
 
 def score(registration_id: str, fillers: dict[str, Filler], *, inputs: InputStore | None = None,
@@ -478,25 +482,36 @@ def score(registration_id: str, fillers: dict[str, Filler], *, inputs: InputStor
 
     Refuses a tampered registration, a corpus or split that moved since it was frozen, a filler set
     that is not the registered one, a filler that fails a dev page first, and a registration that
-    already has a result. A crashed pass resumes from its pages.csv; the result is written last,
-    in one step.
+    already has a result. The pass runs in _private/registered_runs/<id>/, apart from dev runs, and
+    that folder names its registration. A crashed pass resumes from its pages.csv; only the
+    hold-out pages and the registered methods enter the verdict; the result is written last, in
+    one step.
     """
     reg = REG.load(registration_id, reg_root)
     REG.check_state(reg)
     if set(fillers) != set(reg["methods"]):
         raise REG.RegistrationError(f"registered methods {reg['methods']}, given {sorted(fillers)}")
-    root = Path(root) if root is not None else private_dir("runs", registration_id)
+    root = Path(root) if root is not None else private_dir(REGISTERED_RUNS, registration_id)
+    root.mkdir(parents=True, exist_ok=True)
     result_path = root / "result.json"
     if result_path.exists():
         raise REG.AlreadyScored(f"{registration_id} already has a result; a new pass needs a new registration")
+    owner = {"registration_id": registration_id, "frozen_sha256": reg["frozen_sha256"]}
+    owner_path = root / "registration.json"
+    resuming = (root / "pages.csv").exists()
+    if resuming and (not owner_path.exists() or json.loads(owner_path.read_text(encoding="utf-8")) != owner):
+        raise REG.RegistrationError(f"{root} holds rows that are not from {registration_id}'s pass")
     split = S.load()
     inputs = inputs or InputStore()
     labels = labels or LabelStore()
-    if check_first and not (root / "pages.csv").exists():
+    if check_first and not resuming:
         preflight(fillers, split, reg["holdout"], inputs, labels)
+    owner_path.write_text(json.dumps(owner, sort_keys=True) + "\n", encoding="utf-8")
     keys = sorted(k for k, r in split.items() if r["split"] == reg["holdout"])
     rows = run(registration_id, keys, fillers, split, inputs=inputs, labels=labels, root=root,
                incumbent=reg["incumbent"])
+    wanted, allowed = set(keys), {*reg["methods"], reg["incumbent"]}
+    rows = [r for r in rows if r["page_key"] in wanted and r["method"] in allowed]
     result = {"registration_id": registration_id, "manifest_sha256": reg["manifest_sha256"],
               "splits_sha256": reg["splits_sha256"], "holdout": reg["holdout"],
               "test": "one_sided_family_bootstrap",

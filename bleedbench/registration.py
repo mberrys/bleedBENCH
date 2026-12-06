@@ -22,6 +22,7 @@ from . import power as P
 from . import splits as S
 from .baselines.classical import INCUMBENT, PAGE_FILLERS
 from .config import private_dir
+from .privacy import ExportViolation, check_key
 
 VERSION = 1
 NAME = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
@@ -51,9 +52,14 @@ class StaleState(RegistrationError):
 
 
 def check_name(name: str) -> str:
-    """Method names become keys in exported summaries: no spaces, no paths."""
+    """Method names become keys in exported summaries: no spaces, no paths, and nothing the export
+    validator refuses (a name with `text` or `file` in it would only fail after the hold-out ran)."""
     if not NAME.match(name):
         raise ValueError(f"method name {name!r} must match {NAME.pattern}")
+    try:
+        check_key(name)
+    except ExportViolation as e:
+        raise ValueError(f"method name {name!r} cannot be an export key: {e}") from None
     return name
 
 
@@ -122,15 +128,16 @@ def freeze(methods: list[str], *, effect: float, sd_family_delta: float, holdout
             raise AlreadyRegistered(f"{prev['registration_id']} already registers hold-out {holdout!r} "
                                     "on this corpus state")
     n = holdout_families(holdout)["full"] if families_available is None else families_available
+    alpha = round(1 - rule["level"], 6)               # the one-sided test the verdict runs
     reg = {
         "version": VERSION,
         "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "manifest_sha256": state["manifest_sha256"], "splits_sha256": state["splits_sha256"],
         "holdout": holdout, "methods": list(methods), "incumbent": incumbent, "pass_rule": rule,
         "power": {"metric": rule["metric"], "effect": effect, "sd_family_delta": sd_family_delta,
-                  "alpha": P.ALPHA, "power": P.POWER,
-                  "families_needed": P.families_needed(effect, sd_family_delta),
-                  "families_available": n, "mde_available": _finite(P.mde(n, sd_family_delta))},
+                  "alpha": alpha, "power": P.POWER,
+                  "families_needed": P.families_needed(effect, sd_family_delta, alpha),
+                  "families_available": n, "mde_available": _finite(P.mde(n, sd_family_delta, alpha))},
         "seed": seed, "n_boot": n_boot,
     }
     reg = {"registration_id": "reg_" + hashlib.sha256(_canonical(reg)).hexdigest()[:12], **reg,

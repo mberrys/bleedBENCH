@@ -4,8 +4,8 @@
 the review decisions and the splits into one description of the corpus state. A row holds the
 file hash, the hashed family id, the page count, the review decision, and per page the trim size
 in inches, the bleed inset in inches per edge, the scored ring width in pixels, the ground-truth
-source, the edge class per edge, whether the art runs past the trim, and why the page can or
-cannot enter the judge.
+source, the edge class and the invalid reasons per edge (the judge reads both), whether the art
+runs past the trim, and why the page can or cannot enter the judge.
 
 `manifest_sha256` is the SHA-256 of the canonical JSON of all rows. Registrations and results
 name it, so a result always points at one corpus state. `summary()` is the exportable counts
@@ -25,11 +25,14 @@ from .ingest import inventory, probe, review
 from .label import pipeline as LP
 from .privacy import K_ANON_FAMILIES, write_export
 
-VERSION = 3
+VERSION = 4
 PATH = "manifest.jsonl"
 SUMMARY = "manifest_summary.json"
 # Art runs past the trim when the ring carries ink beyond the first pixel (FULL or AMBIGUOUS).
 PAST_TRIM = ("FULL", "AMBIGUOUS")
+# An inferred-trim page has no TrimBox: the probe's size is the media, and the label pipeline
+# insets it by the standard bleed on every side.
+INFERRED_BLEED_IN = 0.125
 
 
 def _bleed_in(label: dict, page: dict) -> dict | None:
@@ -44,6 +47,14 @@ def _bleed_in(label: dict, page: dict) -> dict | None:
         names = ("left", "top", "right", "bottom")                 # probe._inset order
         return {e: round(v / 72.0, 4) for e, v in zip(names, pt)}
     return None
+
+
+def _trim_in(page: dict, gt_source: str | None) -> list[float] | None:
+    """Trim size in inches: the probe's, less the inferred bleed on an inferred-trim page."""
+    t = page.get("trim_in")
+    if t and (gt_source or page.get("gt_candidate")) == "inferred_trim":
+        return [round(v - 2 * INFERRED_BLEED_IN, 4) for v in t]
+    return t
 
 
 def rows() -> list[dict]:
@@ -65,7 +76,7 @@ def rows() -> list[dict]:
                 continue
             lab = labels.get(pk)
             row = {"page_key": pk, "page_index": p["page_index"], "kind": p["kind"],
-                   "trim_in": p.get("trim_in"), "bleed_in": _bleed_in(lab or {}, p)}
+                   "trim_in": _trim_in(p, (lab or {}).get("gt_source")), "bleed_in": _bleed_in(lab or {}, p)}
             if lab and "edges" in lab:
                 cls = {e["edge"]: e["class"] for e in lab["edges"]}
                 row.update({
@@ -73,7 +84,7 @@ def rows() -> list[dict]:
                     "gt_source": lab["gt_source"],
                     "edge_class": cls,
                     "scored_px": {e["edge"]: e["scored_px"] for e in lab["edges"]},
-                    "invalid": sorted({r for e in lab["edges"] for r in e["invalid"]}),
+                    "invalid": {e["edge"]: sorted(e["invalid"]) for e in lab["edges"]},
                     "art_past_trim": {e: cls[e] in PAST_TRIM for e in EDGES},
                     "eligibility": S.eligibility(lab, dec.get(rec["sha256"]), verified),
                     "split": split.get(pk, {}).get("split"),
@@ -147,36 +158,59 @@ def check() -> dict:
 
 
 def summary(rows: list[dict]) -> dict:
-    """Exportable counts. Every cell names the families behind it or is suppressed."""
+    """Exportable counts. Every cell names the families behind it or is suppressed.
+
+    Each table is a partition whose total is public (files.total, pages.total, the other edge
+    partition, the split sizes), so a lone suppressed cell could be read back by subtraction.
+    `_cells` therefore hides further cells until the hidden ones together cover K families.
+    """
     fams = lambda pred: len({r["family_id"] for r in rows if pred(r)})
     n_all = fams(lambda r: True)
-    out = {"protocol": "bleedbench-v3", "manifest_version": VERSION, "manifest_sha256": sha(rows)}
+    version = rows[0]["manifest_version"] if rows else VERSION
+    out = {"protocol": "bleedbench-v3", "manifest_version": version, "manifest_sha256": sha(rows)}
     if n_all < K_ANON_FAMILIES:
         out["files"] = out["pages"] = out["edges_usable"] = {"suppressed": True}
         return out
-    files_in = [r for r in rows if r["review"] == "include"]
-    out["files"] = {"total": len(rows), "reviewed_in": len(files_in), "n_families": n_all,
+    out["files"] = {"total": len(rows), "n_families": n_all,
                     "by_review": _cells((r["review"], r["family_id"]) for r in rows)}
     pages = [(r, p) for r in rows for p in r["pages"]]
     usable = [(r, p) for r, p in pages if p.get("eligibility") == S.USABLE]
-    out["pages"] = {"total": len(pages),
-                    "usable": _cells(("usable", r["family_id"]) for r, _ in usable).get("usable", {"suppressed": True}),
-                    "n_families": n_all,
-                    "by_gt_source": _cells((p.get("gt_source"), r["family_id"]) for r, p in pages),
-                    "by_eligibility": _cells((p.get("eligibility"), r["family_id"]) for r, p in pages)}
-    out["edges_usable"] = _cells(
-        [(cls, r["family_id"]) for r, p in usable for cls in p["edge_class"].values()]
-        + [("art_past_trim" if v else "ends_at_trim_or_paper", r["family_id"])
-           for r, p in usable for v in p["art_past_trim"].values()])
+    # The split sizes add up to the usable count, and usable pages are (nearly all) real-bleed
+    # pages, so neither count can serve to hide another cell.
+    out["pages"] = {"total": len(pages), "n_families": n_all,
+                    "by_gt_source": _cells(((p.get("gt_source"), r["family_id"]) for r, p in pages),
+                                           pinned={"real_bleedbox"}),
+                    "by_eligibility": _cells(((p.get("eligibility"), r["family_id"]) for r, p in pages),
+                                             pinned={S.USABLE})}
+    out["edges_usable"] = {
+        **_cells((cls, r["family_id"]) for r, p in usable for cls in p["edge_class"].values()),
+        **_cells(("art_past_trim" if v else "ends_at_trim_or_paper", r["family_id"])
+                 for r, p in usable for v in p["art_past_trim"].values())}
     out["splits"] = _cells((p["split"], r["family_id"]) for r, p in usable if p["split"])
     return out
 
 
-def _cells(pairs) -> dict:
-    """{key: {n: items, n_families: families}} per key, or a suppressed marker under k families."""
+def _cells(pairs, pinned=frozenset()) -> dict:
+    """One partition: {key: {n, n_families}} per key, or a suppressed marker.
+
+    A key under K families is suppressed, and so are the next smallest keys (never one in
+    `pinned`, whose count is public elsewhere) until the suppressed keys together cover K
+    families, so their sum, which the partition total gives away, is itself k-anonymous. When
+    no choice gets there, the whole partition is suppressed.
+    """
     items, fams = collections.Counter(), collections.defaultdict(set)
     for key, fam in pairs:
         items[key] += 1
         fams[key].add(fam)
-    return {str(k): ({"n": items[k], "n_families": len(fams[k])} if len(fams[k]) >= K_ANON_FAMILIES
-                     else {"suppressed": True}) for k in sorted(items, key=str)}
+    hidden = {k for k in items if len(fams[k]) < K_ANON_FAMILIES}
+    if hidden:
+        union = set().union(*(fams[k] for k in hidden))
+        for k in sorted((k for k in items if k not in hidden and k not in pinned), key=lambda k: (items[k], str(k))):
+            if len(union) >= K_ANON_FAMILIES:
+                break
+            hidden.add(k)
+            union |= fams[k]
+        if len(union) < K_ANON_FAMILIES:
+            hidden = set(items)
+    return {str(k): ({"suppressed": True} if k in hidden else {"n": items[k], "n_families": len(fams[k])})
+            for k in sorted(items, key=str)}

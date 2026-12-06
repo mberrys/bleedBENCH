@@ -42,7 +42,7 @@ python -m bleedbench score --registration reg_<id> --filler "medic=python medic_
 python -m pytest -m private                          # leakage checks and a live judge smoke test
 ```
 
-A dev run scores any fillers on the dev split as often as you like. The hold-out (`test`) is scored once per registration. `register` freezes the corpus state, the methods, the pass rule and the power calculation. `score --registration` refuses a tampered registration, a corpus that moved since, and a second pass. The pass rule is one-sided at 95 percent. The upper bound of the family-bootstrap paired MAE difference against `edge_repeat` must be below zero, and no hold-out page may fail the trim or the contract.
+A dev run scores any fillers on the dev split as often as you like. A run ID resumes: repeating `--dev dev1` scores only the (page, filler) pairs it has not scored yet, so give each new filler revision a new run ID and reuse one only to finish the same run. The hold-out (`test`) is scored once per registration. `register` freezes the corpus state, the methods, the pass rule and the power calculation. `score --registration` refuses a tampered registration, a corpus that moved since, and a second pass. The pass rule is one-sided at 95 percent. The upper bound of the family-bootstrap paired MAE difference against `edge_repeat` must be below zero, and no hold-out page may fail the trim or the contract.
 
 ## Layout
 
@@ -62,7 +62,7 @@ tools/check_no_private.py    pre-commit guard against corpus-derived files
 
 ## Privacy
 
-`_corpus/`, `_private/`, `runs/`, images, PDFs, archives and weights are gitignored. `tools/check_no_private.py` blocks staged files from private paths, binary types, files over 2 MB, and any token in the private token file. Every exported aggregate passes `privacy.validate_export`. Each numeric cell carries `n_families >= 5` or is exactly `{"suppressed": true}`, and strings pass an allowlist with no whitespace or paths. Family and file ids are HMAC-SHA256 with a salt that is never exported.
+`_corpus/`, `_private/`, `runs/`, images, PDFs, archives and weights are gitignored. `tools/check_no_private.py` blocks staged files from private paths, binary types, files over 2 MB, and any token in the private token file. Every exported aggregate passes `privacy.validate_export`. A cell is an object whose values are all scalars and include a number; each carries `n_families >= 5` or is exactly `{"suppressed": true}`. Numbers in a list (an interval's bounds) belong to the cell that holds the list, and an object under a `method` key describes the method rather than a population, so neither is checked on its own. The exporters build every number into a cell. Where a table's total is public, more cells are suppressed until the suppressed ones together cover five families, so no count can be read back by subtraction. Strings pass an allowlist with no whitespace or paths. Family and file ids are HMAC-SHA256 with a salt that is never exported.
 
 ## Licence
 

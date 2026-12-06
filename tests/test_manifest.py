@@ -119,3 +119,122 @@ def test_summary_cells_carry_k_families_or_are_suppressed(state):
         assert cell == {"suppressed": True} or cell["n_families"] >= 5
     with pytest.raises(ExportViolation):
         validate_export({"pages": {"usable": 3, "by_x": {"y": {"n_families": 1}}}})
+
+
+def _derivable(s: dict) -> list[str]:
+    """Suppressed counts that sums and differences of the released numbers pin down exactly.
+
+    The public relations: each table adds up to its total, the two edge tables to the same
+    total (four edges per usable page), and the split sizes to the usable page count."""
+    import numpy as np
+    files, pages, edges, splits = s["files"], s["pages"], s["edges_usable"], s.get("splits", {})
+    art = {"art_past_trim", "ends_at_trim_or_paper"}
+    tables = {"files": files["by_review"], "gt": pages["by_gt_source"], "elig": pages["by_eligibility"],
+              "cls": {k: v for k, v in edges.items() if k not in art},
+              "art": {k: v for k, v in edges.items() if k in art}, "split": splits}
+    unknown = [(t, k) for t, cells in tables.items() for k, c in cells.items() if c.get("suppressed")]
+    col = {u: i for i, u in enumerate(unknown)}
+    n_x = len(unknown) + 1                       # + the usable page count, when it is hidden
+    usable = ("elig", "usable")
+
+    def term(t, k):
+        """(coefficient row over unknowns, known constant) for one cell."""
+        row = np.zeros(n_x)
+        if (t, k) in col:
+            row[col[(t, k)]] = 1
+            return row, 0.0
+        return row, float(tables[t][k]["n"])
+
+    eqs = []
+
+    def equal(lhs: list, rhs: list, const: float = 0.0):
+        row, c = np.zeros(n_x), const
+        for t, k in lhs:
+            r, v = term(t, k)
+            row, c = row + r, c - v
+        for t, k in rhs:
+            r, v = term(t, k)
+            row, c = row - r, c + v
+        eqs.append(row)
+
+    for t, total in (("files", files["total"]), ("gt", pages["total"]), ("elig", pages["total"])):
+        equal([(t, k) for k in tables[t]], [], total)
+    if usable in tables["elig"] and "usable" in tables["elig"]:
+        u = [usable]
+        equal([("split", k) for k in splits], u)
+        equal([("cls", k) for k in tables["cls"]], u * 4)
+        equal([("art", k) for k in tables["art"]], u * 4)
+    A = np.array(eqs)[:, :len(unknown)] if eqs else np.zeros((0, len(unknown)))
+    rank = np.linalg.matrix_rank(A) if len(A) else 0
+    out = []
+    for (t, k), i in col.items():
+        e = np.zeros((1, len(unknown)))
+        e[0, i] = 1
+        if np.linalg.matrix_rank(np.vstack([A, e])) == rank:
+            out.append(f"{t}.{k}")
+    return out
+
+
+def _corpus(n=13):
+    """13 one-page files in 13 families: 6 usable real-bleed pages, 5 pseudo, 2 unverified inferred."""
+    rows = []
+    for i in range(n):
+        fam = f"fam_{i:02d}"
+        review = "include" if i < 6 else "exclude" if i < 11 else "unreviewed"
+        page = {"page_index": 0}
+        if i < 6:
+            page.update(eligibility="usable", gt_source="real_bleedbox", split="dev" if i < 3 else "test",
+                        edge_class={"top": "FULL", "right": "NO_INK" if i < 5 else "STOP",
+                                    "bottom": "STOP", "left": "AMBIGUOUS" if i == 0 else "STOP"})
+            page["art_past_trim"] = {e: c in M.PAST_TRIM for e, c in page["edge_class"].items()}
+        elif i < 11:
+            page.update(eligibility="no_real_bleed", gt_source="pseudo", split=None)
+        else:
+            page.update(eligibility="unverified_trim", gt_source="inferred_trim", split=None)
+        rows.append({"manifest_version": M.VERSION, "sha256": f"{i:064d}", "family_id": fam,
+                     "review": review, "pages": [page]})
+    return rows
+
+
+def test_no_suppressed_count_can_be_read_back_from_the_totals():
+    s = M.summary(_corpus())
+    validate_export(s)
+    assert s["files"]["by_review"]["unreviewed"] == s["files"]["by_review"]["exclude"] == {"suppressed": True}
+    assert s["edges_usable"]["AMBIGUOUS"] == s["edges_usable"]["NO_INK"] == {"suppressed": True}
+    assert s["pages"]["by_eligibility"]["usable"] == {"n": 6, "n_families": 6}       # pinned: the splits add to it
+    assert s["pages"]["by_gt_source"]["real_bleedbox"] == {"n": 6, "n_families": 6}  # pinned: it is the usable count
+    assert s["pages"]["by_gt_source"]["pseudo"] == {"suppressed": True}
+    assert "reviewed_in" not in s["files"] and "usable" not in s["pages"]
+    assert _derivable(s) == []
+
+
+def test_hidden_cells_cover_k_families_or_the_whole_table_is_hidden():
+    assert M._cells([("a", f"f{i}") for i in range(6)] + [("b", "f0")]) == {
+        "a": {"suppressed": True}, "b": {"suppressed": True}}                 # b alone would be total - a
+    many = [("a", f"f{i}") for i in range(9)] + [("b", "g0"), ("c", "h0"), ("c", "h1"), ("c", "h2"), ("c", "h3"),
+                                                 ("c", "h4"), ("c", "h5")]
+    out = M._cells(many)
+    assert out["a"] == {"n": 9, "n_families": 9} and out["b"] == out["c"] == {"suppressed": True}
+
+
+def test_the_exported_manifest_summary_hides_its_suppressed_counts():
+    path = M.AGGREGATES / M.SUMMARY
+    if not path.exists():
+        pytest.skip("no exported summary")
+    s = json.loads(path.read_text(encoding="utf-8"))
+    validate_export(s)
+    assert _derivable(s) == []
+
+
+def test_rows_carry_per_edge_invalid_reasons_and_the_inferred_trim(state, monkeypatch):
+    inv, _ = state
+    pages, labels = M.probe.load(), M.LP.load()
+    labels[0]["edges"][0]["invalid"] = ["V11"]
+    before = M.sha(M.rows())
+    labels[0]["edges"][0]["invalid"], labels[0]["edges"][2]["invalid"] = [], ["V11"]   # same union, other edge
+    assert M.sha(M.rows()) != before
+    assert M.rows()[0]["pages"][0]["invalid"] == {"top": [], "right": [], "bottom": ["V11"], "left": []}
+    pages[1]["gt_candidate"] = labels[1]["gt_source"] = "inferred_trim"
+    pages[1]["trim_in"] = [8.75, 11.25]                                  # the media, no TrimBox
+    assert M.rows()[1]["pages"][0]["trim_in"] == [8.5, 11.0]
+    assert M.rows()[0]["pages"][0]["trim_in"] == [8.5, 11.0]             # a real TrimBox is kept

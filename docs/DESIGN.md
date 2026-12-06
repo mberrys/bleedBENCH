@@ -199,10 +199,13 @@ registration.
 The judge evaluates the pass rule and writes `pass: true` or `false` beside
 the numbers it used, in the result's `verdict`, next to the paired cell for
 the registered metric. A rule that misses narrowly is written as a miss. The
-result is `_private/runs/<registration_id>/result.json`, written last and in
-one step, and it passes the export validator. Its per-page rows are in
-`pages.csv` beside it. A partial `pages.csv` means resume, and a result
-file means refuse.
+result is `_private/registered_runs/<registration_id>/result.json`, apart from
+dev runs, written last and in one step, and it passes the export validator.
+Its per-page rows are in `pages.csv` beside it, and `registration.json` names
+the registration that folder belongs to. A partial `pages.csv` from the same
+registration means resume, one from anywhere else means refuse, and a result
+file means refuse. Only hold-out pages and the registered methods enter the
+verdict. The preflight also stops a filler that changes a trim pixel.
 
 ## Growing the corpus
 
@@ -220,15 +223,23 @@ old splits. A dev run scores the dev split as often as you like and reports
 `sd_family` for the paired difference, which is the input to `power` and
 `register`.
 
-`intake` is incremental. Files already hashed are skipped. `manifest build`
+`intake` is incremental. A file whose size and mtime match its last
+inventory record keeps its hash; `intake --rehash` hashes everything again
+(after a restore that kept both). A file whose content the corpus still
+holds is not copied, and a name clash never overwrites. `manifest build`
 re-clusters families, labels pages that have no label yet, writes the
 manifest, rebuilds the splits, and prints the power line for the hold-out.
 
 The manifest is `_private/manifest.jsonl`, one row per file. Each row holds
 the file hash, the hashed family id, the page count, the review decision,
 and per page the trim size in inches, the bleed inset in inches per edge,
-the scored ring width in pixels, the ground-truth source, the edge class per
-edge, and `art_past_trim` per edge (true when the class is `FULL`). Rows
+the scored ring width in pixels, the ground-truth source, the edge class and
+the invalid reasons per edge (the judge reads both, so a registration's
+manifest digest covers them), and `art_past_trim` per edge (true when the
+class is `FULL`). An inferred-trim page's trim size is the media less the
+standard bleed. Manifest version 4 added the per-edge reasons and that trim
+size, so a manifest built before it reads as stale until `manifest build`
+runs. Rows
 that cannot enter the judge say why (`excluded_by_review`, `no_real_bleed`,
 `unverified_trim`). `manifest_sha256` is the SHA-256 of the canonical JSON.
 Registrations and results name it, so a result always points at one corpus
@@ -245,7 +256,14 @@ confirms it gives about 80 percent power. For δ = 1.0 and σ = 0.8 that is
 6 families. `power.mde(n, sd)` is the
 inverse. `power.zero_event_families(target)` returns the smallest family
 count whose Clopper-Pearson upper bound on zero events is at most `target`.
-`sd_family_delta` comes from a dev run. The registration records all of it.
+`sd_family_delta` comes from a dev run. The registration records all of it,
+at α = 1 − the pass rule's `level`.
+
+The formula treats each family mean as one equally weighted observation,
+while the registered statistic weights pages, so a family with more pages
+counts for more. With very uneven family sizes the power line is an
+approximation, and the hold-out has fewer effective families than it
+counts.
 
 ## Privacy and leakage closures from issue #1
 

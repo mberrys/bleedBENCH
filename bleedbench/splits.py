@@ -125,8 +125,12 @@ def build() -> dict:
         s = summary[r["split"]]
         s["pages"] += 1
         s["families"].add(r["family"])
+    # The cap is applied before assignment, against the expected hold-out size; check it against
+    # the hold-out that resulted, and report (not fix) any family above it.
+    held = summary[HOLDOUT]["pages"] if HOLDOUT in summary else 0
+    breached = sum(1 for f, s in fam_split.items() if s == HOLDOUT and held and by_fam[f]["pages"] > CAP * held)
     return {"sha256": sha, "held_in_dev": len(forced),
-            "cap_waived": bool(cap_forced and not forced),
+            "cap_waived": bool(cap_forced and not forced), "cap_breached": breached,
             "splits": {k: {"pages": v["pages"], "families": len(v["families"])} for k, v in sorted(summary.items())}}
 
 

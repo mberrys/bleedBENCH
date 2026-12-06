@@ -80,7 +80,7 @@ def validate_export(obj: Any, where: str = "$") -> None:
                 raise ExportViolation(f"{where}: non-string key")
             if _FORBIDDEN_KEY.search(k) and k not in _KEY_ALLOW:
                 raise ExportViolation(f"{where}.{k}: forbidden key")
-            _check_string(k, f"{where}.<key>")
+            _check_string(k, f"{where}.<key>")   # check_key, with the path in the message
             validate_export(v, f"{where}.{k}")
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
@@ -91,6 +91,14 @@ def validate_export(obj: Any, where: str = "$") -> None:
         return
     else:
         raise ExportViolation(f"{where}: unsupported type {type(obj).__name__}")
+
+
+def check_key(k: str) -> str:
+    """A key the export validator accepts (method names become keys in exported summaries)."""
+    if _FORBIDDEN_KEY.search(k) and k not in _KEY_ALLOW:
+        raise ExportViolation(f"{k!r}: forbidden key")
+    _check_string(k, "<key>")
+    return k
 
 
 def _check_string(s: str, where: str) -> None:

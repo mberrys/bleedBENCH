@@ -253,7 +253,9 @@ def test_filler_specs():
     assert judge.filler("stretch") == ("stretch", PAGE_FILLERS["stretch"])
     name, f = judge.filler("medic=python fill.py --fast")
     assert name == "medic" and f.command == ["python", "fill.py", "--fast"]
-    for bad in ("nope", "two words=x", "a/b=x"):
+    # a classical name on a command would be scored as the built-in; text_fill would fail the export
+    for bad in ("nope", "two words=x", "a/b=x", "edge_repeat=python x.py", "stretch=python x.py",
+                "text_fill=python x.py"):
         with pytest.raises(ValueError):
             judge.filler(bad)
 

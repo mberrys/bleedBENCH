@@ -2,8 +2,12 @@
 
 The judge resamples families, so the family is the unit here. `sd_family_delta` is the spread of
 per-family mean differences (method minus incumbent) from a dev run: `judge.paired` reports it as
-`sd_family`. The test is one-sided at alpha = 0.05 with 80 percent power, the same one-sided level
-the registered pass rule uses.
+`sd_family`. The test is one-sided at alpha = 1 - level (0.05 by default) with 80 percent power,
+the level the registered pass rule uses.
+
+This treats each family mean as one equally weighted observation. The registered statistic
+weights pages, so a family with more pages counts for more; when family sizes are very uneven
+the calculation is an approximation and the hold-out has fewer effective families than it counts.
 """
 from __future__ import annotations
 

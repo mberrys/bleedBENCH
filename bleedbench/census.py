@@ -128,10 +128,10 @@ def build() -> dict:
         f = fam[L["sha256"]]
         if L["gt_source"] != "real_bleedbox" or f in test_fams:
             continue
-        fams_real.add(f)
         for e in L["edges"]:
             if e["invalid"]:
                 continue
+            fams_real.add(f)                        # a family counts once one of its edges does
             class_counts[e["class"]] += 1
             d = e["depth_q90"]
             thr = e.get("full_min_px", 30)          # V4: the FULL threshold tracks the scored ring

@@ -46,6 +46,7 @@ def test_one_registration_per_corpus_state_and_holdout(tmp_path):
 
 
 @pytest.mark.parametrize("kw", [{"methods": []}, {"methods": ["edge_repeat"]}, {"methods": ["a b"]},
+                                {"methods": ["text_fill"]}, {"methods": ["file_v2"]},
                                 {"methods": ["x", "x"]}, {"holdout": "train"},
                                 {"pass_rule": {"metric": "ssim", "direction": "lower"}},
                                 {"pass_rule": {"level": 1.0}}])
@@ -136,3 +137,39 @@ def test_score_refuses_moved_state_and_wrong_methods(holdout, tmp_path, monkeypa
     monkeypatch.setattr(R, "corpus_state", lambda: {**STATE, "splits_sha256": "d" * 64})
     with pytest.raises(R.StaleState):
         _score(holdout, reg, {"medic_router": PAGE_FILLERS["stretch"]})
+
+
+def test_power_is_calculated_at_the_frozen_level(tmp_path):
+    from bleedbench import power as P
+    reg = _freeze(tmp_path, pass_rule={"level": 0.99})
+    assert reg["power"]["alpha"] == 0.01
+    assert reg["power"]["families_needed"] == P.families_needed(1.0, 0.8, 0.01) > P.families_needed(1.0, 0.8)
+
+
+def test_a_filler_that_changes_the_trim_stops_before_the_holdout(holdout, tmp_path):
+    reg = _freeze(tmp_path, methods=["real"])
+
+    def nudge(page, trim, bleed_px):
+        out = holdout["real_bleed"](page, trim, bleed_px).copy()
+        out[bleed_px, bleed_px] ^= 1                               # one trim pixel
+        return out
+
+    with pytest.raises(judge.PreflightFailed, match="trim pixels"):
+        _score(holdout, reg, {"real": nudge})
+    assert not (tmp_path / "run" / "pages.csv").exists()
+
+
+def test_rows_from_elsewhere_never_reach_the_verdict(holdout, tmp_path):
+    reg = _freeze(tmp_path, methods=["real"])
+    run = tmp_path / "run"
+    run.mkdir()
+    foreign = {"page_key": "d0:0", "family": "fam_d", "split": "dev", "method": "real", "status": "ok",
+               "fail": 1, "fail_reason": "trim", "trim_violations": 5}
+    judge._write_rows(run / "pages.csv", [foreign])
+    with pytest.raises(R.RegistrationError, match="not from"):              # a folder it did not start
+        _score(holdout, reg, {"real": holdout["real_bleed"]})
+    (run / "registration.json").write_text(json.dumps(
+        {"registration_id": reg["registration_id"], "frozen_sha256": reg["frozen_sha256"]}))
+    res = _score(holdout, reg, {"real": holdout["real_bleed"]})             # its own partial pass resumes
+    assert (res["verdict"]["real"]["pass"], res["verdict"]["real"]["reason"]) == (True, "met")
+    assert res["summary"]["methods"]["real"]["pages"] == {"n": 6, "n_families": 6}

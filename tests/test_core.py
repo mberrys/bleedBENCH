@@ -319,3 +319,20 @@ def test_eligibility_names_why_a_page_stays_out():
     assert eligibility(real, "exclude", set()) == "excluded_by_review"
     assert eligibility(real, None, set()) == "excluded_by_review"
     assert eligibility(real, "include_no_export", set()) == "include_no_export"
+
+
+def test_splits_build_reports_a_family_over_the_cap_in_the_resulting_holdout(tmp_path, monkeypatch):
+    import json
+    from bleedbench import families as FAM, splits
+    monkeypatch.setattr(splits, "private_dir", lambda *p: tmp_path.joinpath(*p))
+    monkeypatch.setattr(FAM, "private_dir", lambda *p: tmp_path.joinpath(*p))
+    sizes = [100, 1, 1, 1, 1, 1]
+    fam = {f"s{i}": f"fam_{i}" for i in range(len(sizes))}
+    (tmp_path / "families.json").write_text(json.dumps(fam, indent=0))
+    pages = [{"page_key": f"p{i}_{j}", "sha256": f"s{i}", "family": f"fam_{i}", "gt_source": "real_bleedbox",
+              "full": 1, "no_ink": 0} for i, n in enumerate(sizes) for j in range(n)]
+    monkeypatch.setattr(splits, "usable_pages", lambda: pages)
+    r = splits.build()
+    held = [f for f, s in {r_["family"]: r_["split"] for r_ in splits.load().values()}.items() if s == "test"]
+    assert not r["cap_waived"] and held and "fam_0" not in held
+    assert r["cap_breached"] == len(held)        # 1 page each of a 1/len(held) hold-out, above 20 percent

@@ -1,6 +1,8 @@
 """Inventory the raw corpus: hash every file, extract archives safely, mark exact duplicates.
 
-Incremental: unchanged files (same size and mtime) are not hashed again.
+Incremental: a file with the same size and mtime as its last record is not hashed again. A copy
+that keeps both (a restore that resets the mtime) needs `build(rehash=True)` (`intake --rehash`).
+The file is replaced in one step, so a stopped run never leaves a partial cache behind.
 
 Output: _private/inventory.jsonl, one record per file (including files extracted from zips).
 """
@@ -8,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -99,11 +102,12 @@ def _zip_members(zsha: str, by_origin: dict[str, list[dict]], depth: int = 0) ->
     return out
 
 
-def build(corpus: Path = CORPUS) -> list[dict]:
+def build(corpus: Path = CORPUS, rehash: bool = False) -> list[dict]:
     """Rewrite the inventory. A file whose size and mtime match its last record keeps its hash,
-    and an unchanged archive keeps its extracted members, so a re-run hashes only what is new."""
+    and an unchanged archive keeps its extracted members, so a re-run hashes only what is new.
+    `rehash` hashes and extracts everything again."""
     unz = private_dir("unzipped")
-    rows = _stored()
+    rows = [] if rehash else _stored()
     stored = {(nfc(r["relpath"]), r["origin"]): r for r in rows}
     by_origin: dict[str, list[dict]] = {}
     seen: set[tuple[str, str]] = set()
@@ -143,9 +147,11 @@ def build(corpus: Path = CORPUS) -> list[dict]:
         first_by_sha.setdefault(sha, rel)
         records.append(rec)
     out = private_dir() / "inventory.jsonl"
-    with open(out, "w", encoding="utf-8") as f:
+    tmp = out.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    os.replace(tmp, out)
     return records
 
 

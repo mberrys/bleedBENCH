@@ -2,9 +2,10 @@
 
 `add` copies only files whose type the judge can use (and archives, which may hold them) under
 <corpus>/<batch>/, keeping each path relative to the folder it was given in. A file whose content
-is already in the inventory is skipped; a different file with a name already taken gets its hash
-appended. `run` then rebuilds the inventory (incremental), probes every page, and refreshes the
-private contact sheet. Counts only, never file names.
+is already in the corpus (by the inventory, and still on disk) is skipped; a different file with
+a name already taken gets its hash appended. `run` then rebuilds the inventory (incremental, or
+every file hashed again with `rehash`), probes every page, and refreshes the private contact
+sheet. Counts only, never file names.
 """
 from __future__ import annotations
 
@@ -32,10 +33,26 @@ def _walk(path: Path):
 
 
 def _known_shas() -> set[str]:
+    """Hashes the corpus still holds: an inventoried copy that was deleted since does not count."""
     try:
-        return {r["sha256"] for r in inventory.load()}
+        return {r["sha256"] for r in inventory.load() if Path(r["abspath"]).exists()}
     except FileNotFoundError:
         return set()
+
+
+def _target(path: Path, sha: str) -> tuple[Path | None, bool]:
+    """Where to copy a file with this hash: (None, _) when an identical copy is already there,
+    else the first free name, its hash appended (and a counter after that) on a clash."""
+    renamed = False
+    for i in range(1000):
+        cand = path if i == 0 else path.with_name(
+            f"{path.stem}-{sha[:8]}{'' if i == 1 else f'-{i}'}{path.suffix}")
+        if not cand.exists():
+            return cand, renamed
+        if inventory.sha256_file(cand) == sha:
+            return None, renamed
+        renamed = True
+    raise FileExistsError(f"no free name for {path.name}")
 
 
 def add(paths, batch: str | None = None, corpus: Path | None = None) -> dict:
@@ -54,17 +71,14 @@ def add(paths, batch: str | None = None, corpus: Path | None = None) -> dict:
             if sha in known:
                 counts["skipped_duplicate"] += 1
                 continue
-            target = corpus / batch / p.relative_to(root)
-            if target.exists():
-                if inventory.sha256_file(target) == sha:
-                    counts["skipped_duplicate"] += 1
-                    known.add(sha)
-                    continue
-                target = target.with_name(f"{target.stem}-{sha[:8]}{target.suffix}")
-                counts["renamed"] += 1
+            target, renamed = _target(corpus / batch / p.relative_to(root), sha)
+            known.add(sha)
+            if target is None:
+                counts["skipped_duplicate"] += 1
+                continue
+            counts["renamed"] += renamed
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, target)
-            known.add(sha)
             counts["copied"] += 1
     return counts
 
@@ -77,10 +91,10 @@ def awaiting_review() -> int:
         return sum(1 for r in csv.DictReader(f) if not r.get("decision", "").strip())
 
 
-def run(paths=(), batch: str | None = None) -> dict:
+def run(paths=(), batch: str | None = None, rehash: bool = False) -> dict:
     """add, rebuild the inventory, probe every page, refresh the contact sheet."""
     summary = add(paths, batch=batch) if paths else {}
-    summary["files"] = len(inventory.build())
+    summary["files"] = len(inventory.build(rehash=rehash))
     summary["pages"] = len(probe.run())
     review.contact_sheet()
     summary["awaiting_review"] = awaiting_review()

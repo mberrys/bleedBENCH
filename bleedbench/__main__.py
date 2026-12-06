@@ -1,7 +1,7 @@
 """bleedbench CLI. Each subcommand prints only aggregate counts, never file names or text.
 
   init-salt                       create the private HMAC salt
-  intake [PATH ...] [--batch B]   copy new print files in, re-inventory, probe, refresh the review sheet
+  intake [PATH ...] [--batch B] [--rehash]   copy new print files in, re-inventory, probe, refresh the review sheet
   review [--accept-suggested]     rebuild the contact sheet; report review progress
   manifest build|check            families, labels, splits and manifest; or check the manifest is current
   power --effect E --sd S         families needed for an effect, and what the hold-out can detect
@@ -21,7 +21,7 @@ def _init_salt(args) -> None:
 
 def _intake(args) -> None:
     from .ingest import intake
-    s = intake.run(args.paths, batch=args.batch)
+    s = intake.run(args.paths, batch=args.batch, rehash=args.rehash)
     print("  ".join(f"{k} {v}" for k, v in s.items()))
 
 
@@ -42,7 +42,11 @@ def _manifest(args) -> int:
     r = manifest.refresh()
     s = r["summary"]
     print(f"families {r['families']}  newly labelled {r['labelled']}  label errors {r['label_errors']}")
-    print("splits", r["splits"]["splits"], "| families held in dev:", r["splits"]["held_in_dev"])
+    sp = r["splits"]
+    print("splits", sp["splits"], "| families held in dev:", sp["held_in_dev"])
+    if sp["cap_breached"]:
+        print(f"warning: {sp['cap_breached']} hold-out families each hold more than "
+              f"{splits.CAP:.0%} of the hold-out pages")
     print(f"manifest {s['manifest_sha256'][:12]}  summary -> aggregates/{manifest.SUMMARY}")
     _power_line(registration.holdout_families(splits.HOLDOUT))
     return 0
@@ -83,7 +87,7 @@ def _score(args) -> int:
         res = judge.score(args.registration, fillers)
         for m, v in res["verdict"].items():
             print(f"{m}: {'PASS' if v['pass'] else 'FAIL'} ({v['reason']})")
-        print(f"result -> _private/runs/{args.registration}/result.json")
+        print(f"result -> _private/{judge.REGISTERED_RUNS}/{args.registration}/result.json")
         return 0 if all(v["pass"] for v in res["verdict"].values()) else 1
     s = judge.dev(args.dev, fillers, limit=args.limit)
     for m, c in s["methods"].items():
@@ -109,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("intake", help="copy new print files in, re-inventory, probe, refresh the review sheet")
     sp.add_argument("paths", nargs="*")
     sp.add_argument("--batch", help="corpus subfolder for the new files (default: today's date)")
+    sp.add_argument("--rehash", action="store_true",
+                    help="hash every file again (after a restore that kept sizes and mtimes)")
     sp.set_defaults(fn=_intake)
     sp = sub.add_parser("review", help="build the private contact sheet; report review progress")
     sp.add_argument("--accept-suggested", action="store_true",
