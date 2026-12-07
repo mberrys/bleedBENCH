@@ -1,11 +1,12 @@
-"""Family-disjoint splits (SPEC §3.5 + v2.1 DD69–DD71).
+"""Family-disjoint splits: dev and test (the hold-out), by client family.
 
-Real-GT families  -> cal_sel 25% / cal_cert 25% / val 25% / test 25% (by real-GT pages)
-Other families    -> train_fit 70% / train_dev 10% / gate_fit 20% (by usable pages)
-A family never spans two partitions. Only pages whose file has a human review decision of
-include / include_no_export enter any split. Greedy, seeded, stratified on (pages, STOP edges,
-FULL edges); no family may exceed CAP of a real-GT split unless it cannot fit anywhere, in
-which case it goes to calibration (cal_sel) and is reported.
+A family never spans the two. Greedy, seeded, stratified on (families, FULL edges, NO_INK edges).
+A family larger than CAP of the hold-out would dominate it, so it is held in dev and reported.
+
+Only a page with a human review decision of `include` and real ground truth enters a split:
+its file carries a BleedBox, or its inferred trim was verified by hand. `include_no_export`
+pages stay in the corpus and out of the judge, because every judge result is an exportable
+family aggregate. `eligibility()` names the reason for every other page.
 """
 from __future__ import annotations
 
@@ -18,12 +19,15 @@ from . import families as F
 from .config import private_dir
 from .ingest import review
 from .label import pipeline as LP
+from .privacy import K_ANON_FAMILIES
 from .seeds import unit
 
-REAL = {"cal_sel": 0.25, "cal_cert": 0.25, "val": 0.25, "test": 0.25}
-TRAIN = {"train_fit": 0.70, "train_dev": 0.10, "gate_fit": 0.20}
+PARTS = {"dev": 0.5, "test": 0.5}
+HOLDOUT = "test"
 CAP = 0.20
-SEED = "bleedbench-c0-splits-v2.1"
+SEED = "bleedbench-splits-v3"
+USABLE = "usable"
+REAL_SOURCES = ("real_bleedbox", "inferred_trim")
 
 
 def _verified_inferred() -> set[str]:
@@ -31,29 +35,41 @@ def _verified_inferred() -> set[str]:
     return {l.strip() for l in f.read_text().splitlines() if l.strip()} if f.exists() else set()
 
 
+def eligibility(rec: dict, decision: str | None, verified: set[str]) -> str:
+    """Why a labelled page can or cannot enter the judge."""
+    if decision != "include":
+        return "excluded_by_review" if decision in (None, "exclude") else "include_no_export"
+    src = rec["gt_source"]
+    if src == "inferred_trim" and rec["page_key"] not in verified:
+        return "unverified_trim"
+    if src not in REAL_SOURCES:
+        return "no_real_bleed"
+    return USABLE
+
+
 def usable_pages() -> list[dict]:
     dec = review.decisions()
-    ok_inferred = _verified_inferred()
+    verified = _verified_inferred()
     fam = F.load()
     out = []
     for r in LP.load():
-        if "edges" not in r or dec.get(r["sha256"]) not in ("include", "include_no_export"):
+        if "edges" not in r or eligibility(r, dec.get(r["sha256"]), verified) != USABLE:
             continue
-        src = r["gt_source"]
-        if src == "inferred_trim" and r["page_key"] not in ok_inferred:
-            src = "pseudo_unverified"            # not scored as real until a human verifies it
+        ok = [e for e in r["edges"] if not e["invalid"]]
         out.append({"page_key": r["page_key"], "sha256": r["sha256"], "family": fam.get(r["sha256"]),
-                    "gt_source": src,
-                    "stop": sum(e["class"] == "STOP" and not e["invalid"] for e in r["edges"]),
-                    "full": sum(e["class"] == "FULL" and not e["invalid"] for e in r["edges"])})
+                    "gt_source": r["gt_source"],
+                    "full": sum(e["class"] == "FULL" for e in ok),
+                    "no_ink": sum(e["class"] == "NO_INK" for e in ok)})
     return out
 
 
 def _assign(fams: dict[str, dict], targets: dict[str, float],
             allowed: dict[str, tuple[str, ...]] | None = None) -> dict[str, str]:
     """Greedy, largest family first: put each family where the squared deviation of
-    (pages, STOP edges, FULL edges) from the target shares is smallest."""
-    keys = ("pages", "stop", "full")
+    (families, FULL edges, NO_INK edges) from the target shares is smallest. Family count
+    weighs three times an edge count, because the judge's intervals resample families."""
+    keys = ("families", "full", "no_ink")
+    weight = {"families": 3.0, "full": 1.0, "no_ink": 1.0}
     tot = {k: sum(f[k] for f in fams.values()) for k in keys}
     cur = {s: dict.fromkeys(keys, 0) for s in targets}
 
@@ -62,7 +78,7 @@ def _assign(fams: dict[str, dict], targets: dict[str, float],
         for s, share in targets.items():
             for k in keys:
                 if tot[k]:
-                    c += (cur[s][k] / (share * tot[k]) - 1) ** 2 * (2.0 if k == "pages" else 1.0)
+                    c += (cur[s][k] / (share * tot[k]) - 1) ** 2 * weight[k]
         return c
 
     out = {}
@@ -84,43 +100,38 @@ def _assign(fams: dict[str, dict], targets: dict[str, float],
 
 def build() -> dict:
     pages = usable_pages()
-    by_fam: dict[str, dict] = defaultdict(lambda: {"pages": 0, "stop": 0, "full": 0, "real": 0})
+    by_fam: dict[str, dict] = defaultdict(lambda: {"pages": 0, "families": 1, "full": 0, "no_ink": 0})
     for p in pages:
         f = by_fam[p["family"]]
         f["pages"] += 1
-        if p["gt_source"] in ("real_bleedbox", "inferred_trim"):
-            f["real"] += 1
-    real_f = {k: {"pages": v["real"], "stop": 0, "full": 0} for k, v in by_fam.items() if v["real"]}
-    for p in pages:
-        if p["family"] in real_f and p["gt_source"] in ("real_bleedbox", "inferred_trim"):
-            real_f[p["family"]]["stop"] += p["stop"]
-            real_f[p["family"]]["full"] += p["full"]
-    other_f = {k: {"pages": v["pages"], "stop": 0, "full": 0} for k, v in by_fam.items() if not v["real"]}
-    # A family larger than CAP of one real split cannot sit in val/test without dominating it;
-    # it is restricted to the two calibration halves (reported, SPEC §3.5 / DD69).
-    tot_real = sum(v["pages"] for v in real_f.values())
-    forced = {f for f, v in real_f.items() if v["pages"] > CAP * 0.25 * tot_real}
-    a_real = _assign(real_f, REAL, {f: ("cal_sel", "cal_cert") for f in forced})
-    # Same idea on the training side: a family bigger than CAP of the small partitions would make
-    # train_dev / gate_fit a single-family set, so it may only go to train_fit.
-    tot_other = sum(v["pages"] for v in other_f.values())
-    big_other = {f for f, v in other_f.items() if v["pages"] > CAP * TRAIN["gate_fit"] * tot_other}
-    a_other = _assign(other_f, TRAIN, {f: ("train_fit",) for f in big_other})
-    fam_split = {**a_real, **a_other}
+        f["full"] += p["full"]
+        f["no_ink"] += p["no_ink"]
+    tot = sum(v["pages"] for v in by_fam.values())
+    forced = {f for f, v in by_fam.items() if v["pages"] > CAP * PARTS[HOLDOUT] * tot}
+    cap_forced = set(forced)
+    # In a small corpus every family exceeds the cap. Forcing them all would leave the hold-out
+    # empty, so the cap is waived (and reported) when too few families would remain to score.
+    if len(by_fam) - len(forced) < K_ANON_FAMILIES:
+        forced = set()
+    fam_split = _assign(dict(by_fam), PARTS, {f: ("dev",) for f in forced})
     rows = [{"page_key": p["page_key"], "family": p["family"], "split": fam_split[p["family"]],
              "gt_source": p["gt_source"]} for p in pages]
-    blob = json.dumps({"seed": SEED, "families_sha256": _families_sha(), "pages": rows}, sort_keys=True).encode()
+    blob = json.dumps({"seed": SEED, "parts": PARTS, "families_sha256": _families_sha(), "pages": rows},
+                      sort_keys=True).encode()
     sha = hashlib.sha256(blob).hexdigest()
     (private_dir() / "splits.json").write_bytes(blob)
-    summary = defaultdict(lambda: {"pages": 0, "real_pages": 0, "families": set()})
+    summary = defaultdict(lambda: {"pages": 0, "families": set()})
     for r in rows:
         s = summary[r["split"]]
         s["pages"] += 1
-        s["real_pages"] += r["gt_source"] in ("real_bleedbox", "inferred_trim")
         s["families"].add(r["family"])
-    return {"sha256": sha, "forced_to_cal_sel": len(forced),
-            "splits": {k: {"pages": v["pages"], "real_pages": v["real_pages"], "families": len(v["families"])}
-                       for k, v in sorted(summary.items())}}
+    # The cap is applied before assignment, against the expected hold-out size; check it against
+    # the hold-out that resulted, and report (not fix) any family above it.
+    held = summary[HOLDOUT]["pages"] if HOLDOUT in summary else 0
+    breached = sum(1 for f, s in fam_split.items() if s == HOLDOUT and held and by_fam[f]["pages"] > CAP * held)
+    return {"sha256": sha, "held_in_dev": len(forced),
+            "cap_waived": bool(cap_forced and not forced), "cap_breached": breached,
+            "splits": {k: {"pages": v["pages"], "families": len(v["families"])} for k, v in sorted(summary.items())}}
 
 
 class StaleSplits(RuntimeError):
@@ -147,7 +158,10 @@ def load() -> dict[str, dict]:
         _check_legacy_disjoint(d["pages"])
     elif built_on != _families_sha():
         raise StaleSplits("families.json changed since splits.json was built; run splits.build()")
-    return {r["page_key"]: r for r in d["pages"]}
+    rows = d["pages"]
+    if any(r["split"] not in PARTS for r in rows):
+        raise StaleSplits("splits.json has partitions other than dev/test; run splits.build()")
+    return {r["page_key"]: r for r in rows}
 
 
 def _check_legacy_disjoint(rows: list[dict]) -> None:

@@ -1,13 +1,11 @@
-"""Inference-time label isolation (SPEC V10).
+"""Inference-time label isolation.
 
-`store.LabelStore` refuses to open while `BLEEDBENCH_INFERENCE=1`. This module wraps a method
-call in that flag, so a learned method that reaches for GT fails loudly instead of silently
-scoring against labels. The runner has already opened its own store before the guard, and the
-methods only receive the input tile and its unknown mask, so sealing the call is enough here.
-
-A subprocess boundary would also isolate imports and global state. It is not required for the
-methods in this repo, which are plain callables over numpy arrays; if a method is added that
-needs it, add the subprocess wrapper here rather than widening the runner.
+`store.LabelStore` refuses to open while `BLEEDBENCH_INFERENCE=1`. `sealed()` sets that flag for
+the duration of a filler call, so an in-process filler that reaches for ground truth fails loudly
+instead of scoring against it. The judge opens its own label store before the seal, and a filler
+only receives the trim content. This is a tripwire, not a sandbox: a filler that already holds a
+store handle, or reads _private/ directly, is still in process. `judge.SubprocessFiller` runs a
+filler in its own process, which inherits the flag.
 """
 from __future__ import annotations
 

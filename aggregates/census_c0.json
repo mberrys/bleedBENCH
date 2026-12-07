@@ -38,7 +38,6 @@
     "p": 0.6429
    }
   },
-  "families": 90,
   "orientation": {
    "landscape": {
     "ci95": [
@@ -59,7 +58,6 @@
     "p": 0.7619
    }
   },
-  "pages": 588,
   "quiet_share": {
    "ci95": [
     0.1496,
@@ -152,92 +150,75 @@
   "k_anonymity_families": 5,
   "material": "pdf_bboxlog_topmost_at_trim"
  },
- "protocol": "bleedbench-v2.1",
+ "protocol": "bleedbench-v3",
  "real_gt_non_test": {
   "depth_q90_hist": {
-   "0-1": 283,
-   ">=full": 245
+   "0-1": 303,
+   ">=full": 161,
+   "n_families": 16
   },
   "edge_class_counts": {
-   "FULL": 245,
-   "NO_INK": 37,
-   "STOP": 246
+   "FULL": 161,
+   "NO_INK": 32,
+   "STOP": 271,
+   "n_families": 16
   },
-  "families": 22,
   "material_share_inked": {
    "flat": {
     "ci95": [
-     0.0054,
-     0.3696
-    ],
-    "n": 491,
-    "n_families": 21,
-    "p": 0.1711
-   },
-   "gradient": {
-    "ci95": [
      0.0,
-     0.1081
+     0.352
     ],
-    "n": 491,
-    "n_families": 21,
-    "p": 0.0224
+    "n": 432,
+    "n_families": 16,
+    "p": 0.1458
    },
    "image": {
     "ci95": [
-     0.3365,
-     0.9474
+     0.3476,
+     1.0
     ],
-    "n": 491,
-    "n_families": 21,
-    "p": 0.6578
+    "n": 432,
+    "n_families": 16,
+    "p": 0.713
    },
    "stroke": {
     "ci95": [
-     0.0232,
-     0.2975
+     0.0,
+     0.3089
     ],
-    "n": 491,
-    "n_families": 21,
-    "p": 0.1487
+    "n": 432,
+    "n_families": 16,
+    "p": 0.1412
    }
   },
   "p_full_given_inked": {
    "ci95": [
-    0.146,
-    0.8884
+    0.0306,
+    0.8011
    ],
-   "n": 491,
-   "n_families": 21,
-   "p": 0.499
+   "n": 432,
+   "n_families": 16,
+   "p": 0.3727
   },
   "p_full_given_material": {
    "flat": {
     "suppressed": true
    },
-   "gradient": {
-    "suppressed": true
-   },
    "image": {
     "ci95": [
-     0.0911,
-     0.7333
+     0.0176,
+     0.5
     ],
-    "n": 323,
-    "n_families": 17,
-    "p": 0.2632
+    "n": 308,
+    "n_families": 14,
+    "p": 0.1331
    },
    "stroke": {
-    "ci95": [
-     0.5714,
-     1.0
-    ],
-    "n": 73,
-    "n_families": 5,
-    "p": 0.9452
+    "suppressed": true
    }
   }
  },
- "splits_sha256": "1c3fdb9b1d4fdf8449680895cb1eed001d5cc749ed1bdd9592c3c242b036f658",
+ "splits_sha256": "bc1d2a7938975da58847be91256bbcb4551b492690c39f119ac55686d8e16778",
  "tier": "C0"
 }

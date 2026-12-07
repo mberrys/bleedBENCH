@@ -1,12 +1,12 @@
-"""C0 census (v2.1): measured priors that replace v2.0's assumed marginals (O1 / ASM-A1).
+"""Corpus census: what the reviewed corpus looks like, as k-anonymous aggregates.
 
 Two populations, never pooled:
-  deployment  every included page (what production sees; mostly no-bleed exports). Quiet share
-              is measured at the page's real trim = the media edge, from the outer 2 px.
-  real_gt     pages with a real BleedBox, NON-TEST families only (DD76): hidden-bleed class by
+  deployment  every reviewed-in page with a label (what production sees; mostly no-bleed
+              exports). Quiet share is measured at the page's real trim, from the outer 2 px.
+  real_gt     pages with a real BleedBox in families outside the hold-out: hidden-bleed class by
               material, depth histogram.
-Every proportion carries a family-cluster bootstrap 95% CI and n_families; cells with fewer
-than 5 families are suppressed. Output: aggregates/census_c0.json (committable).
+Every cell carries a family-cluster bootstrap 95% CI and n_families; cells with fewer than 5
+families are suppressed. Output: aggregates/census_c0.json (committable).
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from . import families as F
 from . import splits as S
 from .config import AGGREGATES
 from .geometry import EDGES
-from .ingest import probe
+from .ingest import probe, review
 from .label import edges as E
 from .label import pipeline as LP
 from .privacy import K_ANON_FAMILIES, write_export
@@ -35,11 +35,9 @@ def _boot_prop(fam_num: dict, fam_den: dict, seed: int = 0) -> dict:
     num = np.array([fam_num.get(f, 0) for f in fams], float)
     den = np.array([fam_den[f] for f in fams], float)
     n_f = int((den > 0).sum())
-    if den.sum() == 0:
+    if den.sum() == 0 or n_f < K_ANON_FAMILIES:
         return {"suppressed": True}
     p = float(num.sum() / den.sum())
-    if n_f < K_ANON_FAMILIES:
-        return {"suppressed": True}
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, len(fams), (N_BOOT, len(fams)))
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -48,6 +46,13 @@ def _boot_prop(fam_num: dict, fam_den: dict, seed: int = 0) -> dict:
     lo, hi = np.percentile(bs, [2.5, 97.5])
     return {"p": round(p, 4), "ci95": [round(float(lo), 4), round(float(hi), 4)],
             "n": int(den.sum()), "n_families": n_f}
+
+
+def _counts(counts: dict, n_families: int) -> dict:
+    """A count table as an exportable cell (or suppressed)."""
+    if n_families < K_ANON_FAMILIES:
+        return {"suppressed": True}
+    return {**{k: int(v) for k, v in sorted(counts.items())}, "n_families": n_families}
 
 
 def _outer_no_ink(lab: LabelStore, page_key: str, rec: dict) -> list[bool]:
@@ -76,17 +81,18 @@ def _outer_no_ink(lab: LabelStore, page_key: str, rec: dict) -> list[bool]:
 def build() -> dict:
     split = S.load()
     fam = F.load()
+    dec = review.decisions()
     probes = {p["page_key"]: p for p in probe.load()}
     labels = {r["page_key"]: r for r in LP.load() if "edges" in r}
     lab = LabelStore()
-    pages = [k for k in split if k in labels]
-    test_fams = {split[k]["family"] for k in pages if split[k]["split"] == "test"}
+    pages = [k for k, r in labels.items() if dec.get(r["sha256"]) == "include"]
+    test_fams = {r["family"] for r in split.values() if r["split"] == S.HOLDOUT}
 
-    # ---------------- deployment population (all included pages) ----------------
+    # ---------------- deployment population (all reviewed-in pages) ----------------
     quiet_num, quiet_den = collections.Counter(), collections.Counter()
     size_b, cs_b, rot_b, orient_b = (collections.defaultdict(collections.Counter) for _ in range(4))
     for k in pages:
-        f = split[k]["family"]
+        f = fam[labels[k]["sha256"]]
         L = labels[k]
         if L["gt_source"] == "real_bleedbox":
             no_ink = [e["class"] == "NO_INK" for e in L["edges"]]
@@ -106,12 +112,11 @@ def build() -> dict:
               "has_cmyk" if "DeviceCMYK" in cs else "has_spot" if p.get("has_separation") else \
               "has_icc" if "ICCBased" in cs else "rgb_or_vector"
         cs_b[tag][f] += 1
-    dep = {"pages": len(pages), "families": len({split[k]["family"] for k in pages}),
-           "quiet_share": _boot_prop(quiet_num, quiet_den)}
+    dep = {"quiet_share": _boot_prop(quiet_num, quiet_den)}
     for name, b in (("size", size_b), ("colour", cs_b), ("rotation", rot_b), ("orientation", orient_b)):
         dep[name] = {key: _boot_prop(cnt, quiet_den, seed=derive("census", name, key) % 1000) for key, cnt in sorted(b.items())}
 
-    # ---------------- real-GT, non-test families ----------------
+    # ---------------- real-GT pages, families outside the hold-out ----------------
     cls_num = collections.defaultdict(collections.Counter)
     cls_den = collections.defaultdict(collections.Counter)
     class_counts = collections.Counter()
@@ -120,13 +125,13 @@ def build() -> dict:
     fams_real = set()
     for k in pages:
         L = labels[k]
-        f = split[k]["family"]
+        f = fam[L["sha256"]]
         if L["gt_source"] != "real_bleedbox" or f in test_fams:
             continue
-        fams_real.add(f)
         for e in L["edges"]:
             if e["invalid"]:
                 continue
+            fams_real.add(f)                        # a family counts once one of its edges does
             class_counts[e["class"]] += 1
             d = e["depth_q90"]
             thr = e.get("full_min_px", 30)          # V4: the FULL threshold tracks the scored ring
@@ -138,16 +143,15 @@ def build() -> dict:
                 full_den[f] += 1
                 full_num[f] += e["class"] == "FULL"
     real = {
-        "families": len(fams_real),
-        "edge_class_counts": dict(class_counts),
-        "depth_q90_hist": dict(depth_hist),
+        "edge_class_counts": _counts(class_counts, len(fams_real)),
+        "depth_q90_hist": _counts(depth_hist, len(fams_real)),
         "p_full_given_inked": _boot_prop(full_num, full_den),
         "p_full_given_material": {m: _boot_prop(cls_num[m], cls_den[m], seed=i)
                                   for i, m in enumerate(sorted(cls_den))},
         "material_share_inked": {m: _boot_prop({f: v for f, v in cls_den[m].items()}, full_den, seed=50 + i)
                                  for i, m in enumerate(sorted(cls_den))},
     }
-    out = {"protocol": "bleedbench-v2.1", "tier": "C0", "splits_sha256": S.sha(),
+    out = {"protocol": "bleedbench-v3", "tier": "C0", "splits_sha256": S.sha(),
            "deployment": dep, "real_gt_non_test": real,
            "method": {"bootstrap": "family_cluster_percentile", "bootstrap_draws": N_BOOT,
                       "k_anonymity_families": K_ANON_FAMILIES,

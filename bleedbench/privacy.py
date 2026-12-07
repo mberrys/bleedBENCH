@@ -55,8 +55,10 @@ def validate_export(obj: Any, where: str = "$") -> None:
     """Reject anything that is not a plain aggregate.
 
     Rules: no key that suggests a path/name/free text; keys and values must pass the same
-    string allowlist; a suppressed cell holds exactly {"suppressed": true}; every dict that
-    carries `n_families` must have it >= K_ANON_FAMILIES.
+    string allowlist; a suppressed cell holds exactly {"suppressed": true}; every leaf object
+    (values scalar, or lists of scalars such as an interval) that carries a number, in a value
+    or in such a list, is a cell and must carry `n_families >= K_ANON_FAMILIES`, unless it is
+    listed in _META_KEYS.
     """
     if isinstance(obj, dict):
         if obj.get("suppressed") is True:
@@ -64,6 +66,14 @@ def validate_export(obj: Any, where: str = "$") -> None:
                 raise ExportViolation(f"{where}: suppressed cell carries extra fields {sorted(obj)}")
         elif "suppressed" in obj:
             raise ExportViolation(f"{where}: suppressed must be exactly True")
+        flat = [v for v in obj.values() if not isinstance(v, list)] + [
+            x for v in obj.values() if isinstance(v, list) for x in v]
+        leaf = all(not isinstance(v, (dict, list)) for v in flat)
+        numeric = any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in flat)
+        if leaf and numeric and not obj.get("suppressed"):
+            if not _is_meta(where) and (not isinstance(obj.get("n_families"), int)
+                                        or obj["n_families"] < K_ANON_FAMILIES):
+                raise ExportViolation(f"{where}: numeric cell without n_families >= {K_ANON_FAMILIES}")
         if "n_families" in obj and not obj.get("suppressed"):
             nf = obj["n_families"]
             if not isinstance(nf, int) or nf < K_ANON_FAMILIES:
@@ -73,7 +83,7 @@ def validate_export(obj: Any, where: str = "$") -> None:
                 raise ExportViolation(f"{where}: non-string key")
             if _FORBIDDEN_KEY.search(k) and k not in _KEY_ALLOW:
                 raise ExportViolation(f"{where}.{k}: forbidden key")
-            _check_string(k, f"{where}.<key>")
+            _check_string(k, f"{where}.<key>")   # check_key, with the path in the message
             validate_export(v, f"{where}.{k}")
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
@@ -86,6 +96,16 @@ def validate_export(obj: Any, where: str = "$") -> None:
         raise ExportViolation(f"{where}: unsupported type {type(obj).__name__}")
 
 
+def check_key(k: str) -> str:
+    """A key the export validator accepts (method names become keys in exported summaries)."""
+    if _FORBIDDEN_KEY.search(k) and k not in _KEY_ALLOW:
+        raise ExportViolation(f"{k!r}: forbidden key")
+    if k in _RESERVED_KEYS:
+        raise ExportViolation(f"{k!r}: reserved key")
+    _check_string(k, "<key>")
+    return k
+
+
 def _check_string(s: str, where: str) -> None:
     if len(s) > 80 or _PATHLIKE.search(s.replace("n/a", "")) or not _ALLOWED_STR.match(s):
         raise ExportViolation(f"{where}: string not allowed in export: {s[:30]!r}")
@@ -93,6 +113,15 @@ def _check_string(s: str, where: str) -> None:
 
 # Keys that look sensitive by regex but are fixed vocabulary in our schema.
 _KEY_ALLOW = {"filetype", "profile_name"}
+# Keys the validator reads as markers. A method under one of these names would break its summary.
+_RESERVED_KEYS = {"suppressed", "n_families", "method"}
+# Leaf objects that describe method, not a population, so k-anonymity does not apply to them.
+# Matched on the last path segment.
+_META_KEYS = {"method"}
+
+
+def _is_meta(where: str) -> bool:
+    return where.rsplit(".", 1)[-1] in _META_KEYS
 
 
 def suppress(cell: dict, n_families: int) -> dict:

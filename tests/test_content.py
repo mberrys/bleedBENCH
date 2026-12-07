@@ -1,7 +1,7 @@
-"""Feature stats must not read the zeroed unknown band through a bounding-box pad."""
+"""Content-class stats must not read the zeroed unknown band through a bounding-box pad."""
 import numpy as np
 
-from bleedbench import features as FT
+from bleedbench import content as CT
 
 
 def test_stats_ignores_the_zeroed_unknown_band():
@@ -11,7 +11,7 @@ def test_stats_ignores_the_zeroed_unknown_band():
     unknown[:16] = True
     region = np.zeros((64, 64), bool)
     region[16:32] = True                      # known band beside the seam
-    st = FT._stats(rgb, region, unknown)
+    st = CT._stats(rgb, region, unknown)
     assert st["grad_mean"] == 0.0
     assert st["edge_density"] == 0.0
 
@@ -26,7 +26,7 @@ def test_stats_is_zero_on_a_flat_tile_whatever_the_seam_side():
     reg = np.zeros((64, 64), bool)
     reg[16:32] = True
     for k in range(4):
-        st = FT._stats(np.ascontiguousarray(np.rot90(base, k)),
+        st = CT._stats(np.ascontiguousarray(np.rot90(base, k)),
                        np.ascontiguousarray(np.rot90(reg, k)),
                        np.ascontiguousarray(np.rot90(unk, k)))
         assert st["grad_mean"] == 0.0, k

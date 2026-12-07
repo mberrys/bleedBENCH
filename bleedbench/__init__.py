@@ -1,4 +1,3 @@
-"""bleedBENCH reference harness (v2.1 development)."""
+"""bleedBENCH: a versioned print-job corpus and an independent second judge for bleed fillers."""
 
-__version__ = "2.1.0.dev0"
-PROTOCOL = "bleedbench-v2.1"
+__version__ = "3.0.0.dev0"

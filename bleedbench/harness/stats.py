@@ -43,10 +43,12 @@ def design_effect(icc: float, m_bar: float) -> float:
     return 1 + (m_bar - 1) * icc
 
 
-def cluster_bootstrap(values: np.ndarray, clusters: np.ndarray, n_boot: int = 2000, seed: int = 0,
-                      weights: np.ndarray | None = None) -> dict:
-    """Mean with a cluster (family) percentile bootstrap 95% CI. Same seed => same draws, so
-    two methods evaluated on the same units get paired resamples."""
+def cluster_bootstrap_means(values: np.ndarray, clusters: np.ndarray, n_boot: int = 2000, seed: int = 0,
+                            weights: np.ndarray | None = None) -> tuple[float, np.ndarray, int]:
+    """(mean, bootstrap means, clusters): resample whole clusters (families) with replacement.
+
+    The draws depend only on the seed and the number of clusters, so two quantities computed
+    over the same clusters with the same seed get paired resamples."""
     values = np.asarray(values, float)
     w = np.ones_like(values) if weights is None else np.asarray(weights, float)
     uniq, inv = np.unique(clusters, return_inverse=True)
@@ -55,7 +57,14 @@ def cluster_bootstrap(values: np.ndarray, clusters: np.ndarray, n_boot: int = 20
     ww = np.bincount(inv, weights=w, minlength=k)
     rng = np.random.default_rng(seed)
     draws = rng.integers(0, k, (n_boot, k))
-    bs = sw[draws].sum(1) / ww[draws].sum(1)
+    return float(sw.sum() / ww.sum()), sw[draws].sum(1) / ww[draws].sum(1), int(k)
+
+
+def cluster_bootstrap(values: np.ndarray, clusters: np.ndarray, n_boot: int = 2000, seed: int = 0,
+                      weights: np.ndarray | None = None) -> dict:
+    """Mean with a cluster (family) percentile bootstrap 95% CI. Same seed => same draws, so
+    two methods evaluated on the same units get paired resamples."""
+    mean, bs, k = cluster_bootstrap_means(values, clusters, n_boot, seed, weights)
     lo, hi = np.percentile(bs, [2.5, 97.5])
-    return {"mean": float(sw.sum() / ww.sum()), "ci95": [float(lo), float(hi)], "n_families": int(k),
+    return {"mean": mean, "ci95": [float(lo), float(hi)], "n_families": k,
             "few_cluster": bool(k < FEW_CLUSTERS)}

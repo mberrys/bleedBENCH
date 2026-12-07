@@ -1,7 +1,9 @@
 """Manual review support: a private contact sheet, and the decision loader.
 
 The human fills the `decision` column of _private/review/pii_queue.csv with include / exclude /
-include_no_export. Rows left blank are treated as NOT reviewed, and such files enter no split.
+include_no_export. Rows left blank are treated as NOT reviewed. Only `include` pages enter a split;
+`include_no_export` keeps a file in the corpus and out of the judge (every judge result is an
+exportable family aggregate).
 """
 from __future__ import annotations
 

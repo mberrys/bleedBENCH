@@ -4,7 +4,9 @@ Checks the staged file list (or paths given on the command line) for:
   - anything inside _corpus/, _private/, runs/ or .venv/, including nested and absolute paths
   - images, PDFs, archives, model weights, design files
   - files over 2 MB
-  - private tokens (client names etc.) listed in _private/tokens.txt, one per line, if present
+  - private tokens (client names etc.) listed in tokens.txt in the private folder (_private/, or
+    $BLEEDBENCH_PRIVATE when set), one per line, in the name or the bytes of every file that is
+    not already blocked as a binary type. Without that list it says so and checks the rest.
 
 Staged mode reads the bytes from the git index, not the working tree, so a post-stage edit
 cannot hide a violation. Explicit paths are read from disk.
@@ -12,6 +14,7 @@ Exit 1 on any violation. Stdlib only.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,8 +24,6 @@ BAD_DIRS = {"_corpus", "_private", "runs", ".venv"}
 BAD_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".heic", ".webp", ".gif", ".psd", ".svg",
            ".pdf", ".zip", ".pptx", ".ckpt", ".pt", ".pth", ".safetensors", ".onnx",
            ".npy", ".npz", ".pkl"}
-TEXT_EXT = {".md", ".json", ".csv", ".py", ".txt", ".toml", ".yaml", ".yml", ".cfg", ".ini",
-            ".ipynb", ".rst", ".html", ".js", ".ts", ".sql", ".tex", ".log", ".sh"}
 MAX_BYTES = 2 * 1024 * 1024
 
 
@@ -32,8 +33,13 @@ def staged() -> list[str]:
     return [p for p in out.splitlines() if p]
 
 
+def token_file() -> Path:
+    """The private folder's tokens.txt, where bleedbench keeps its private outputs."""
+    return Path(os.environ.get("BLEEDBENCH_PRIVATE", REPO / "_private")) / "tokens.txt"
+
+
 def tokens() -> list[str]:
-    f = REPO / "_private" / "tokens.txt"
+    f = token_file()
     if not f.exists():
         return []
     return [t.strip().lower() for t in f.read_text(encoding="utf-8").splitlines()
@@ -71,7 +77,7 @@ def check(paths: list[str], from_index: bool = False) -> list[str]:
             continue
         if len(data) > MAX_BYTES:
             errs.append(f"{rel}: larger than 2 MB")
-        if toks and suffix in TEXT_EXT:
+        if toks and suffix not in BAD_EXT:       # any text format, .jsonl included
             text = data.decode("utf-8", errors="ignore").lower()
             hit = [t for t in toks if t in text or t in norm.lower()]
             if hit:
@@ -81,6 +87,8 @@ def check(paths: list[str], from_index: bool = False) -> list[str]:
 
 def main(argv: list[str]) -> int:
     paths = argv or staged()
+    if not token_file().exists():
+        print(f"NOTE no token list at {token_file()}: private names are not checked")
     errs = check(paths, from_index=not argv)
     for e in errs:
         print("BLOCK", e)
